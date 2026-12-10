@@ -23,6 +23,7 @@ int main(void) {
     }
 
     while (true) {
+        StatusLed::instance().setMode(LedMode::SearchingPhone);
         Logger::instance()->info("Connection Strategy: %d\n", connectionStrategy);
 
         // Per connection setup and processing

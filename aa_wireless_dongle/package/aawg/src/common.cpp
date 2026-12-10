@@ -1,8 +1,10 @@
+#include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <syslog.h>
+#include <unistd.h>
 
 #include "common.h"
 #include "proto/WifiInfoResponse.pb.h"
@@ -146,3 +148,112 @@ void Logger::info(const char *format, ...) {
   va_end(args);
 }
 #pragma endregion Logger
+
+#pragma region StatusLed
+StatusLed &StatusLed::instance() {
+  static StatusLed s_instance;
+  return s_instance;
+}
+
+StatusLed::StatusLed() {
+  for (const char *dir : {"/sys/class/leds/ACT", "/sys/class/leds/led0"}) {
+    std::string trigPath = std::string(dir) + "/trigger";
+    std::string brightPath = std::string(dir) + "/brightness";
+    if (access(brightPath.c_str(), W_OK) == 0) {
+      m_brightnessPath = brightPath;
+      std::ofstream trig(trigPath);
+      if (trig.is_open()) {
+        trig << "none\n";
+      }
+      std::ifstream maxFile(std::string(dir) + "/max_brightness");
+      std::string maxVal;
+      if (maxFile.is_open() && std::getline(maxFile, maxVal) &&
+          !maxVal.empty() && maxVal != "0") {
+        m_onValue = maxVal;
+      }
+      break;
+    }
+  }
+  if (!m_brightnessPath.empty()) {
+    m_worker = std::thread(&StatusLed::workerLoop, this);
+  }
+}
+
+StatusLed::~StatusLed() {
+  if (m_worker.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_stop = true;
+    }
+    m_cv.notify_all();
+    m_worker.join();
+  }
+}
+
+void StatusLed::setBrightness(bool on) {
+  if (m_brightnessPath.empty()) {
+    return;
+  }
+  std::ofstream out(m_brightnessPath);
+  if (out.is_open()) {
+    out << (on ? m_onValue : "0") << "\n";
+  }
+}
+
+void StatusLed::setMode(LedMode mode) {
+  if (m_brightnessPath.empty()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_mode == mode) {
+      return;
+    }
+    m_mode = mode;
+  }
+  m_cv.notify_all();
+}
+
+void StatusLed::workerLoop() {
+  std::unique_lock<std::mutex> lock(m_mutex);
+  auto waitStep = [&](int ms, LedMode expected) {
+    return m_cv.wait_for(lock, std::chrono::milliseconds(ms), [&]() {
+      return m_stop || m_mode != expected;
+    });
+  };
+
+  while (!m_stop) {
+    LedMode cur = m_mode;
+    if (cur == LedMode::StreamingActive) {
+      lock.unlock();
+      setBrightness(true);
+      lock.lock();
+      m_cv.wait(lock, [&]() {
+        return m_stop || m_mode != LedMode::StreamingActive;
+      });
+    } else if (cur == LedMode::SearchingPhone) {
+      // Double-blink pattern while waiting/searching for a paired phone
+      const int durationsMs[4] = {120, 120, 120, 1140};
+      const bool states[4] = {true, false, true, false};
+      for (int i = 0; i < 4; ++i) {
+        lock.unlock();
+        setBrightness(states[i]);
+        lock.lock();
+        if (m_stop || m_mode != LedMode::SearchingPhone) {
+          break;
+        }
+        if (waitStep(durationsMs[i], LedMode::SearchingPhone)) {
+          break;
+        }
+      }
+    } else {
+      lock.unlock();
+      setBrightness(false);
+      lock.lock();
+      m_cv.wait(lock, [&]() { return m_stop || m_mode != LedMode::Off; });
+    }
+  }
+  lock.unlock();
+  setBrightness(false);
+}
+#pragma endregion StatusLed

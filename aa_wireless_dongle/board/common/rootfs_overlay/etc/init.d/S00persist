@@ -8,6 +8,7 @@ case "$1" in
 		echo "Setup persistent storage..."
 		mkdir -p /persist/seedrng
 		mkdir -p /persist/bluetooth
+		mkdir -p /persist/dropbear
 		;;
 	*)
 		echo "Usage: $0 {start}"

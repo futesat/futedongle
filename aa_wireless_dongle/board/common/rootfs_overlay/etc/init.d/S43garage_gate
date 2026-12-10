@@ -31,18 +31,38 @@ load_conf() {
 	set +a
 }
 
+LED_DIR=""
+for cand in /sys/class/leds/ACT /sys/class/leds/led0; do
+	if [ -d "$cand" ]; then
+		LED_DIR="$cand"
+		break
+	fi
+done
+LED_ON="1"
+if [ -n "$LED_DIR" ] && [ -r "$LED_DIR/max_brightness" ]; then
+	LED_MAX=$(cat "$LED_DIR/max_brightness" 2>/dev/null)
+	[ -n "$LED_MAX" ] && [ "$LED_MAX" != "0" ] && LED_ON="$LED_MAX"
+fi
+
+set_led() {
+	[ -n "$LED_DIR" ] && echo "$1" > "$LED_DIR/brightness" 2>/dev/null || true
+}
+
 bring_up_ap() {
 	if pidof hostapd >/dev/null 2>&1; then
 		return 0
 	fi
-	log_info "Bringing up 5 GHz Android Auto AP on wlan0..."
+	log_info "Bringing up Android Auto AP on wlan0..."
 	ifdown -f wlan0 >/dev/null 2>&1 || true
 	ifup wlan0 >/dev/null 2>&1 || log_info "WARNING: ifup wlan0 failed."
 }
 
 case "$1" in
 	start)
-		[ -f "$HOLD_FLAG" ] || exit 0
+		if [ ! -f "$HOLD_FLAG" ]; then
+			bring_up_ap
+			exit 0
+		fi
 
 		load_conf
 		HOLD_TIMEOUT="${AAWG_GARAGE_HOLD_TIMEOUT_SEC:-120}"
@@ -52,10 +72,19 @@ case "$1" in
 		[ "$HOLD_TIMEOUT" -lt 10 ] && HOLD_TIMEOUT=10
 		[ "$HOLD_TIMEOUT" -gt 600 ] && HOLD_TIMEOUT=600
 
+		[ -n "$LED_DIR" ] && echo "none" > "$LED_DIR/trigger" 2>/dev/null || true
+
 		log_info "Holding Android Auto radios until Car START (timeout ${HOLD_TIMEOUT}s)..."
 		TICKS=0
 		MAX_TICKS=$((HOLD_TIMEOUT * 5))
 		while [ -f "$HOLD_FLAG" ] && [ "$TICKS" -lt "$MAX_TICKS" ]; do
+			# Slow 0.5 Hz ACT LED blink (1s ON / 1s OFF) while waiting for Car START
+			if [ $(( (TICKS / 5) % 2 )) -eq 0 ]; then
+				set_led "$LED_ON"
+			else
+				set_led "0"
+			fi
+
 			# Without the telemetry daemon nobody can detect START; give up after 5s
 			if [ "$TICKS" -ge 25 ] && ! pidof gte_telemetryd >/dev/null 2>&1; then
 				log_info "gte_telemetryd is not running; Car START cannot be detected."

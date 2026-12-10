@@ -434,6 +434,7 @@ void AAWProxy::handleClient(int server_sock) {
     }
 
     Logger::instance()->info("Forwarding data between TCP and USB\n");
+    StatusLed::instance().setMode(LedMode::StreamingActive);
     std::atomic<bool> should_exit = false;
     {
         std::lock_guard<std::mutex> lock(m_exit_mutex);
@@ -482,6 +483,7 @@ void AAWProxy::handleClient(int server_sock) {
     usb_version_major = 0;
     usb_version_minor = 0;
 
+    StatusLed::instance().setMode(LedMode::SearchingPhone);
     Logger::instance()->info("Forwarding stopped\n");
 }
 

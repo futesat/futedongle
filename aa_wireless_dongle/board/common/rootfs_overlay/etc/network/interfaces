@@ -9,15 +9,15 @@ iface lo inet loopback
 #iface usb0 inet dhcp
 #  hostname $(hostname)
 
-auto wlan0
+# wlan0 is brought up by S43garage_gate once any garage_hold finishes
 iface wlan0 inet static
   address 10.0.0.1
   netmask 255.255.255.0
   # Defer the Android Auto AP while S38garage_opener holds the garage link
   pre-up [ ! -f /var/run/garage_hold ]
   pre-up rfkill unblock wifi 2>/dev/null || true
-  pre-up sleep 0.5
-  pre-up hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd
+  pre-up sleep 0.3
+  pre-up hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd || { sed -i '/^ht_capab=/d;/^vht_oper_/d' /var/run/hostapd.conf && hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd; }
   #post-up dnsmasq
   #pre-down killall -q dnsmasq
   post-down killall -q hostapd

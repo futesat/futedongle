@@ -8,7 +8,7 @@ if [ -z "$AAWG_CONF_SOURCED" ]; then
     set +a
 fi
 
-if [ -z "$AAWG_ENABLE_SSH" ]; then
-    echo "AAWG_ENABLE_SSH is not set. Skipping SSH setup."
-    exit
+if [ "${1:-start}" != "stop" ] && [ "${AAWG_ENABLE_SSH:-0}" != "1" ]; then
+    echo "SSH disabled (AAWG_ENABLE_SSH != 1). Skipping dropbear."
+    exit 0
 fi

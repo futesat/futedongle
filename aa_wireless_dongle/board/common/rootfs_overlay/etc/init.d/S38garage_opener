@@ -36,6 +36,7 @@ GARAGE_IN_RANGE_FLAG="/var/run/garage_in_range"
 GARAGE_OPENED_ONCE_FLAG="/var/run/garage_opened_once"
 GARAGE_HOLD_FLAG="/var/run/garage_hold"
 GARAGE_LOCK_DIR="/var/run/garage_lock"
+GARAGE_WIFI_CACHE="/persist/garage_wifi_cache"
 
 GARAGE_TOUCHED_WLAN0=0
 WATCHDOG_PID=""
@@ -255,8 +256,8 @@ probe_garage_at_boot() {
 		BT_WAIT=$((BT_WAIT + 1))
 	done
 	rfkill unblock bluetooth 2>/dev/null || true
-	hciconfig hci0 up 2>/dev/null || true
-	sleep 0.3
+	btmgmt --index 0 power on >/dev/null 2>&1 || hciconfig hci0 up 2>/dev/null || true
+	sleep 0.2
 
 	GARAGE_TOUCHED_WLAN0=1
 	trap 'trap "" EXIT INT TERM; cleanup; exit 0' EXIT INT TERM
@@ -281,17 +282,51 @@ probe_garage_at_boot() {
 	ip link set wlan0 up 2>/dev/null || true
 	iw dev wlan0 set power_save off 2>/dev/null || true
 
-	write_wpa_conf "$FULL_FREQ_LIST"
-
-	rm -f "$WPA_LOG"
-	log_info "Probing garage Wi-Fi '${SSID}' at boot (hidden=${SCAN_SSID}, band=${BAND}, timeout=${TIMEOUT_SEC}s)..."
-	if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
-		log_info "Failed to launch wpa_supplicant during boot probe."
-		return 0
+	CACHED_SSID=""
+	CACHED_FREQ=""
+	if [ -r "$GARAGE_WIFI_CACHE" ]; then
+		CACHED_SSID=$(sed -n '1p' "$GARAGE_WIFI_CACHE" 2>/dev/null)
+		CACHED_FREQ=$(sed -n '2p' "$GARAGE_WIFI_CACHE" 2>/dev/null)
+		case "$CACHED_FREQ" in
+			''|*[!0-9]*) CACHED_FREQ="" ;;
+		esac
+		[ "$CACHED_SSID" != "$SSID" ] && CACHED_FREQ=""
 	fi
 
-	if ! wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
-		log_info "Garage Wi-Fi '${SSID}' not in range at boot (${TIMEOUT_SEC}s timeout); garage trigger disarmed for this drive."
+	CONNECTED=0
+	if [ -n "$CACHED_FREQ" ]; then
+		write_wpa_conf "freq_list=${CACHED_FREQ}"
+		rm -f "$WPA_LOG"
+		log_info "Probing garage Wi-Fi '${SSID}' on cached ${CACHED_FREQ} MHz (fast 2s probe)..."
+		if wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 && \
+		   wait_for_wpa_connection 20; then
+			CONNECTED=1
+		else
+			kill_wpa_and_wait
+			FALLBACK_SEC="$TIMEOUT_SEC"
+			[ "$FALLBACK_SEC" -gt 3 ] && FALLBACK_SEC=3
+			write_wpa_conf "$FULL_FREQ_LIST"
+			rm -f "$WPA_LOG"
+			if wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 && \
+			   wait_for_wpa_connection $((FALLBACK_SEC * 10)); then
+				CONNECTED=1
+			fi
+		fi
+	else
+		write_wpa_conf "$FULL_FREQ_LIST"
+		rm -f "$WPA_LOG"
+		log_info "Probing garage Wi-Fi '${SSID}' at boot (hidden=${SCAN_SSID}, band=${BAND}, timeout=${TIMEOUT_SEC}s)..."
+		if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
+			log_info "Failed to launch wpa_supplicant during boot probe."
+			return 0
+		fi
+		if wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
+			CONNECTED=1
+		fi
+	fi
+
+	if [ "$CONNECTED" != "1" ]; then
+		log_info "Garage Wi-Fi '${SSID}' not in range at boot; garage trigger disarmed for this drive."
 		return 0
 	fi
 
@@ -337,6 +372,11 @@ probe_garage_at_boot() {
 		printf 'GARAGE_TARGET_MAC="%s"\n' "$GARAGE_TARGET_MAC"
 		printf 'GARAGE_GW_MAC="%s"\n' "$GARAGE_GW_MAC"
 	} >> "$GARAGE_ENV_FILE"
+
+	if [ -n "$GARAGE_FREQ" ] && { [ "$CACHED_SSID" != "$SSID" ] || [ "$CACHED_FREQ" != "$GARAGE_FREQ" ]; }; then
+		printf '%s\n%s\n' "$SSID" "$GARAGE_FREQ" > "${GARAGE_WIFI_CACHE}.tmp" 2>/dev/null && \
+			mv -f "${GARAGE_WIFI_CACHE}.tmp" "$GARAGE_WIFI_CACHE" 2>/dev/null || true
+	fi
 
 	touch "$GARAGE_IN_RANGE_FLAG"
 	touch "$GARAGE_HOLD_FLAG"

@@ -303,6 +303,7 @@ bool BluetoothHandler::connectDevice() {
             if (deviceTrusted && !deviceTrusted->value()) {
                 deviceTrusted->set_value(true);
                 Logger::instance()->info("Marked bluetooth device as trusted: %s\n", device_path.c_str());
+                sync();
             }
 
             const bool isConnected = (deviceConnected && deviceConnected->value());

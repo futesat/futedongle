@@ -235,6 +235,118 @@ int countUndervoltageEvents() {
     return count;
 }
 
+std::map<std::string, std::string> readConfigMap();
+bool isValidMacOrEmpty(const std::string& s);
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+struct PairedBtPhone {
+    std::string mac;
+    std::string name;
+    bool trusted{false};
+};
+
+std::vector<PairedBtPhone> readPairedBluetoothPhones(const std::string& configuredObdMac) {
+    std::vector<PairedBtPhone> phones;
+    std::string obdMac = configuredObdMac;
+    if (obdMac.empty()) {
+        obdMac = readFirstLine("/var/run/obd_ble_mac");
+        if (obdMac.empty()) {
+            obdMac = readFirstLine("/persist/obd_ble_mac");
+        }
+    }
+    obdMac = toLowerAscii(obdMac);
+
+    DIR* btRoot = opendir("/persist/bluetooth");
+    if (!btRoot) {
+        return phones;
+    }
+
+    struct dirent* adapterEntry = nullptr;
+    while ((adapterEntry = readdir(btRoot)) != nullptr) {
+        std::string adapterDirName = adapterEntry->d_name;
+        if (adapterDirName.empty() || adapterDirName[0] == '.' || !isValidMacOrEmpty(adapterDirName)) {
+            continue;
+        }
+
+        std::string adapterPath = "/persist/bluetooth/" + adapterDirName;
+        DIR* adapterDir = opendir(adapterPath.c_str());
+        if (!adapterDir) {
+            continue;
+        }
+
+        struct dirent* devEntry = nullptr;
+        while ((devEntry = readdir(adapterDir)) != nullptr) {
+            std::string devMac = devEntry->d_name;
+            if (devMac.empty() || devMac[0] == '.' || !isValidMacOrEmpty(devMac)) {
+                continue;
+            }
+
+            std::ifstream infoFile(adapterPath + "/" + devMac + "/info");
+            if (!infoFile.is_open()) {
+                continue;
+            }
+
+            bool hasBondKey = false;
+            bool inGeneral = false;
+            bool trusted = false;
+            std::string name;
+            std::string alias;
+            std::string line;
+
+            while (std::getline(infoFile, line)) {
+                std::string t = trim(line);
+                if (t.empty() || t[0] == '#') {
+                    continue;
+                }
+                if (t.front() == '[' && t.back() == ']') {
+                    inGeneral = (t == "[General]");
+                    if (t == "[LinkKey]" || t == "[LongTermKey]" ||
+                        t == "[SlaveLongTermKey]" || t == "[PeripheralLongTermKey]") {
+                        hasBondKey = true;
+                    }
+                    continue;
+                }
+                if (inGeneral) {
+                    if (t.rfind("Name=", 0) == 0) {
+                        name = t.substr(5);
+                    } else if (t.rfind("Alias=", 0) == 0) {
+                        alias = t.substr(6);
+                    } else if (t == "Trusted=true") {
+                        trusted = true;
+                    }
+                }
+            }
+
+            if (!hasBondKey) {
+                continue;
+            }
+
+            std::string displayName = !name.empty() ? name : (!alias.empty() ? alias : devMac);
+            std::string lowerMac = toLowerAscii(devMac);
+            std::string lowerName = toLowerAscii(displayName);
+            if ((!obdMac.empty() && lowerMac == obdMac) ||
+                lowerName.find("vlink") != std::string::npos ||
+                lowerName.find("v-link") != std::string::npos ||
+                lowerName.find("vgate") != std::string::npos ||
+                lowerName.find("icar") != std::string::npos ||
+                lowerName.find("obd") != std::string::npos) {
+                continue;
+            }
+
+            phones.push_back({devMac, displayName, trusted});
+        }
+        closedir(adapterDir);
+    }
+    closedir(btRoot);
+    return phones;
+}
+
 std::string buildStatusJson() {
     // Uptime
     double uptimeSec = 0.0;
@@ -313,6 +425,28 @@ std::string buildStatusJson() {
     bool garageDisarmed = (access("/var/run/garage_disarmed", F_OK) == 0);
     int undervoltageCount = countUndervoltageEvents();
 
+    auto cfg = readConfigMap();
+    std::string btAlias = cfg["AAWG_BLUETOOTH_NAME"];
+    if (btAlias.empty()) {
+        btAlias = "futedongle";
+    }
+    if (cfg["AAWG_CONNECTION_STRATEGY"] == "0" && btAlias.rfind("AndroidAuto-", 0) != 0) {
+        btAlias = "AndroidAuto-" + btAlias;
+    }
+    bool btPairable = aawgdRunning && !tcpProxyActive && !garageHoldActive;
+    auto pairedPhones = readPairedBluetoothPhones(cfg["AAWG_OBD_BLE_MAC"]);
+    std::ostringstream pairedJson;
+    pairedJson << "[";
+    for (size_t i = 0; i < pairedPhones.size(); ++i) {
+        if (i > 0) {
+            pairedJson << ",";
+        }
+        pairedJson << "{\"mac\":\"" << jsonEscape(pairedPhones[i].mac) << "\","
+                   << "\"name\":\"" << jsonEscape(pairedPhones[i].name) << "\","
+                   << "\"trusted\":" << (pairedPhones[i].trusted ? "true" : "false") << "}";
+    }
+    pairedJson << "]";
+
     // DHCP Leases
     std::ostringstream leasesJson;
     leasesJson << "[";
@@ -369,6 +503,10 @@ std::string buildStatusJson() {
     out << "\"active_gadget\":\"" << jsonEscape(activeGadget) << "\",";
     out << "\"aawgd_running\":" << (aawgdRunning ? "true" : "false") << ",";
     out << "\"tcp_proxy_active\":" << (tcpProxyActive ? "true" : "false") << ",";
+    out << "\"bt_alias\":\"" << jsonEscape(btAlias) << "\",";
+    out << "\"bt_pairable\":" << (btPairable ? "true" : "false") << ",";
+    out << "\"bt_paired_count\":" << pairedPhones.size() << ",";
+    out << "\"bt_paired_devices\":" << pairedJson.str() << ",";
     out << "\"garage_in_range\":" << (garageInRange ? "true" : "false") << ",";
     out << "\"garage_hold_active\":" << (garageHoldActive ? "true" : "false") << ",";
     out << "\"garage_opened_once\":" << (garageOpenedOnce ? "true" : "false") << ",";
@@ -672,7 +810,8 @@ void handleGetConfig(int clientFd) {
 
 void handlePostConfig(int clientFd, const std::string& body) {
     auto updates = parseQueryOrForm(body);
-    auto cfg = readConfigMap();
+    auto oldCfg = readConfigMap();
+    auto cfg = oldCfg;
 
     for (const auto& [k, v] : updates) {
         if (cfg.find(k) == cfg.end()) {
@@ -841,6 +980,11 @@ void handlePostConfig(int clientFd, const std::string& body) {
         }
     }
 
+    // Prevent a stale /persist/aawgd.conf from shadowing newly saved /boot/aawgd.conf
+    if (writeOk && bootMountedRw) {
+        unlink(PERSIST_CONF_PATH);
+    }
+
     sync();
     if (bootMountedRw) {
         (void)system("/bin/mount -o remount,ro /boot 2>/dev/null");
@@ -851,17 +995,52 @@ void handlePostConfig(int clientFd, const std::string& body) {
     }
 
     if (!writeOk) {
-        sendJsonError(clientFd, "500 Internal Server Error", "Failed to write /boot/aawgd.conf");
+        sendJsonError(clientFd, "500 Internal Server Error", "Failed to write " + targetPath);
         return;
     }
 
-    if (access("/etc/init.d/S42gte_telemetry", X_OK) == 0) {
-        (void)system("(/etc/init.d/S42gte_telemetry restart) </dev/null >/dev/null 2>&1 &");
-    } else {
-        (void)system("(/etc/init.d/S94gte_telemetry restart) </dev/null >/dev/null 2>&1 &");
+    const bool sshChanged = (cfg["AAWG_ENABLE_SSH"] != oldCfg["AAWG_ENABLE_SSH"]);
+    const bool telemetryChanged = (cfg["AAWG_ENABLE_OBD_TELEMETRY"] != oldCfg["AAWG_ENABLE_OBD_TELEMETRY"] ||
+                                   cfg["AAWG_OBD_BLE_MAC"] != oldCfg["AAWG_OBD_BLE_MAC"] ||
+                                   cfg["AAWG_ENABLE_GARAGE_OPEN"] != oldCfg["AAWG_ENABLE_GARAGE_OPEN"]);
+    const bool wifiChanged = (cfg["AAWG_WIFI_SSID"] != oldCfg["AAWG_WIFI_SSID"] ||
+                              cfg["AAWG_WIFI_PASSWORD"] != oldCfg["AAWG_WIFI_PASSWORD"] ||
+                              cfg["AAWG_COUNTRY_CODE"] != oldCfg["AAWG_COUNTRY_CODE"]);
+    const bool aawgdChanged = (wifiChanged ||
+                               cfg["AAWG_BLUETOOTH_NAME"] != oldCfg["AAWG_BLUETOOTH_NAME"] ||
+                               cfg["AAWG_CONNECTION_STRATEGY"] != oldCfg["AAWG_CONNECTION_STRATEGY"] ||
+                               cfg["AAWG_EARLY_USB_VERSION_EXCHANGE"] != oldCfg["AAWG_EARLY_USB_VERSION_EXCHANGE"]);
+
+    if (sshChanged) {
+        if (cfg["AAWG_ENABLE_SSH"] == "1") {
+            (void)system("(/sbin/ifconfig eth0 up 2>/dev/null; [ -f /var/run/udhcpc.eth0.pid ] || /sbin/udhcpc -b -S -p /var/run/udhcpc.eth0.pid -i eth0 >/dev/null 2>&1; AAWG_ENABLE_SSH=1 /etc/init.d/S50dropbear start) </dev/null >/dev/null 2>&1 &");
+        } else {
+            (void)system("(/etc/init.d/S50dropbear stop; [ -f /var/run/udhcpc.eth0.pid ] && kill $(cat /var/run/udhcpc.eth0.pid) 2>/dev/null && rm -f /var/run/udhcpc.eth0.pid; /sbin/ifconfig eth0 down 2>/dev/null) </dev/null >/dev/null 2>&1 &");
+        }
+    }
+
+    if (telemetryChanged) {
+        if (access("/etc/init.d/S42gte_telemetry", X_OK) == 0) {
+            (void)system("(/etc/init.d/S42gte_telemetry restart) </dev/null >/dev/null 2>&1 &");
+        } else {
+            (void)system("(/etc/init.d/S94gte_telemetry restart) </dev/null >/dev/null 2>&1 &");
+        }
+    }
+
+    if (wifiChanged) {
+        (void)system("(/etc/init.d/S39hostapd_conf start) </dev/null >/dev/null 2>&1 &");
+    }
+
+    if (aawgdChanged) {
+        (void)system("(/etc/init.d/S93aawgd restart) </dev/null >/dev/null 2>&1 &");
+    }
+
+    std::string msg = "Configuration saved to " + targetPath;
+    if (wifiChanged) {
+        msg += " (reboot to apply new Wi-Fi AP SSID/password)";
     }
     sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
-                     "{\"ok\":true,\"message\":\"Configuration saved to /boot/aawgd.conf\"}");
+                     "{\"ok\":true,\"message\":\"" + jsonEscape(msg) + "\"}");
 }
 
 void handlePostGps(int clientFd, const std::string& body) {
@@ -900,9 +1079,32 @@ void handlePostActions(int clientFd, const std::string& body) {
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
                          "{\"ok\":true,\"message\":\"Restarting aawgd service...\"}");
     } else if (action == "clear_bt_pairings") {
-        (void)system("(rm -rf /persist/bluetooth/* && /etc/init.d/S93aawgd restart) </dev/null >/dev/null 2>&1 &");
+        (void)system("("
+                     "for mac in $(/usr/bin/bluetoothctl devices Paired 2>/dev/null | awk '{print $2}'); do "
+                     "/usr/bin/bluetoothctl remove \"$mac\" >/dev/null 2>&1 || true; "
+                     "done; "
+                     "/etc/init.d/S93aawgd stop; "
+                     "/etc/init.d/S90bt_agent stop; "
+                     "[ -x /etc/init.d/S42gte_telemetry ] && /etc/init.d/S42gte_telemetry stop; "
+                     "for s in /etc/init.d/S40bluetooth /etc/init.d/S41bluetooth; do [ -x \"$s\" ] && \"$s\" stop; done; "
+                     "OBD_MAC=$(cat /persist/obd_ble_mac 2>/dev/null | tr 'a-z' 'A-Z'); "
+                     "for d in /persist/bluetooth/*/*; do "
+                     "[ -d \"$d\" ] || continue; "
+                     "bn=$(basename \"$d\"); "
+                     "[ \"$bn\" = \"cache\" ] && continue; "
+                     "[ -n \"$OBD_MAC\" ] && [ \"$bn\" = \"$OBD_MAC\" ] && continue; "
+                     "rm -rf \"$d\"; "
+                     "done; "
+                     "sync; "
+                     "btmgmt --index 0 power on >/dev/null 2>&1 || true; "
+                     "for s in /etc/init.d/S40bluetooth /etc/init.d/S41bluetooth; do [ -x \"$s\" ] && \"$s\" start; done; "
+                     "sleep 0.5; "
+                     "/etc/init.d/S90bt_agent start; "
+                     "[ -x /etc/init.d/S42gte_telemetry ] && /etc/init.d/S42gte_telemetry start; "
+                     "/etc/init.d/S93aawgd start"
+                     ") </dev/null >/dev/null 2>&1 &");
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
-                         "{\"ok\":true,\"message\":\"Cleared Bluetooth pairings and restarted aawgd.\"}");
+                         "{\"ok\":true,\"message\":\"Cleared phone Bluetooth pairings and restarted Bluetooth + aawgd.\"}");
     } else if (action == "capture_snapshot_now") {
         (void)system("(flock -x /var/run/boot_mount.lock -c '/bin/mount -o remount,rw /boot 2>/dev/null && { echo \"=== MANUAL WEB SNAPSHOT $(date) ===\"; /usr/bin/bluetoothctl show 2>/dev/null; /sbin/ip addr 2>/dev/null; ls -la /var/run/garage_* 2>/dev/null; cat /var/run/garage_env 2>/dev/null; cat /var/log/messages 2>/dev/null; /bin/dmesg 2>/dev/null; } > /boot/car_debug.log 2>&1 && sync && /bin/mount -o remount,ro /boot 2>/dev/null') </dev/null >/dev/null 2>&1 &");
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",

@@ -486,6 +486,8 @@ struct DiscoveredObdDevice {
     std::string address;
     std::string name;
     int score{0};
+    bool hasLiveAdv{false};
+    bool isConnected{false};
 };
 
 // Inspect BlueZ ManagedObjects to find the Vgate iCar Pro 2S BLE endpoint ("IOS-Vlink" / 18f0 / fff0)
@@ -576,6 +578,10 @@ std::optional<DiscoveredObdDevice> findObdBleDeviceInObjects(
             cand.address = addr;
             cand.name = name.empty() ? "Vgate iCar Pro 2S" : name;
             cand.score = score;
+            cand.hasLiveAdv = (props.find("RSSI") != props.end());
+            if (auto it = props.find("Connected"); it != props.end()) {
+                try { cand.isConnected = it->second.to_bool(); } catch (...) {}
+            }
             best = cand;
         }
     }
@@ -1024,6 +1030,9 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 
+    bool forceBleRefreshScan = false;
+    int asleepScanCount = 0;
+
     while (!g_shouldExit.load()) {
         if (!telemetryEnabled && access(GARAGE_HOLD_FLAG, F_OK) != 0) {
             Logger::instance()->info("OBD Telemetry: Live telemetry disabled and garage_hold is no longer active; exiting daemon.\n");
@@ -1074,8 +1083,13 @@ int main() {
         } catch (...) {}
 
         auto obdDev = findObdBleDeviceInObjects(objects, configuredMac);
-        if (!obdDev.has_value()) {
-            // Run a bounded 4-second BLE-only ("Transport": "le") scan to discover IOS-Vlink
+        const bool needsBleScan = !obdDev.has_value() ||
+                                  (!obdDev->isConnected && (!obdDev->hasLiveAdv || forceBleRefreshScan));
+        if (needsBleScan) {
+            // Populate kernel LE adv_entries with a live ADV_IND before Device1.Connect()
+            // so BlueZ 5.79 / Linux 6.6 does not abort cached LE devices with le-connection-abort-by-local.
+            const int maxTicks = obdDev.has_value() ? 6 : 16; // 1.5s refresh if cached, 4.0s initial discovery
+            forceBleRefreshScan = false;
             try {
                 auto setDiscoveryFilter = adapterObj->create_method<void(DBus::Properties)>(
                     INTERFACE_BLUEZ_ADAPTER, "SetDiscoveryFilter");
@@ -1084,16 +1098,26 @@ int main() {
                 auto stopDiscovery = adapterObj->create_method<void()>(
                     INTERFACE_BLUEZ_ADAPTER, "StopDiscovery");
 
-                DBus::Properties filter;
-                filter["Transport"] = DBus::Variant(std::string("le"));
-                (*setDiscoveryFilter)(filter);
+                try {
+                    DBus::Properties filter;
+                    filter["Transport"] = DBus::Variant(std::string("le"));
+                    filter["DuplicateData"] = DBus::Variant(true);
+                    (*setDiscoveryFilter)(filter);
+                } catch (...) {
+                    DBus::Properties filter;
+                    filter["Transport"] = DBus::Variant(std::string("le"));
+                    (*setDiscoveryFilter)(filter);
+                }
                 (*startDiscovery)();
 
-                for (int tick = 0; tick < 8 && !g_shouldExit.load(); ++tick) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                for (int tick = 0; tick < maxTicks && !g_shouldExit.load(); ++tick) {
+                    if (access(GARAGE_FIRING_FLAG, F_OK) == 0) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     objects = (*getManagedObjects)();
                     obdDev = findObdBleDeviceInObjects(objects, configuredMac);
-                    if (obdDev.has_value()) {
+                    if (obdDev.has_value() && obdDev->hasLiveAdv) {
                         break;
                     }
                 }
@@ -1108,6 +1132,18 @@ int main() {
             writeTelemetrySnapshot(state);
             std::this_thread::sleep_for(std::chrono::seconds(3));
             continue;
+        }
+
+        if (!obdDev->isConnected && !obdDev->hasLiveAdv) {
+            ++asleepScanCount;
+            if ((asleepScanCount % 4) != 0) {
+                state.driveMode = "WAITING FOR VGATE WAKEUP...";
+                writeTelemetrySnapshot(state);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                continue;
+            }
+        } else {
+            asleepScanCount = 0;
         }
 
         // Persist discovered BLE MAC so future boots connect directly without scanning
@@ -1139,9 +1175,14 @@ int main() {
                 (*devConnect)();
             }
         } catch (DBus::Error& e) {
+            std::string errMsg = e.what() ? e.what() : "";
             Logger::instance()->info("OBD Telemetry: Connect to %s failed: %s\n",
-                                     obdDev->address.c_str(), e.what());
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+                                     obdDev->address.c_str(), errMsg.c_str());
+            if (errMsg.find("le-connection-abort-by-local") != std::string::npos ||
+                errMsg.find("Host is down") != std::string::npos) {
+                forceBleRefreshScan = true;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
             continue;
         }
 

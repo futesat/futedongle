@@ -23,11 +23,12 @@ case "$1" in
 			if [ -d /sys/class/net/eth0 ]; then
 				/sbin/ifconfig eth0 down 2>/dev/null || true
 			fi
+			[ -x /etc/init.d/S50dropbear ] && /etc/init.d/S50dropbear stop >/dev/null 2>&1 || true
 		fi
 
-		# Stop redundant background daemons (BCM2711 has hardware iproc-rng200 and no cron jobs are used)
-		/etc/init.d/S21rngd stop >/dev/null 2>&1 || true
-		/etc/init.d/S50crond stop >/dev/null 2>&1 || true
+		# Stop redundant background daemons if present
+		[ -x /etc/init.d/S21rngd ] && /etc/init.d/S21rngd stop >/dev/null 2>&1 || true
+		[ -x /etc/init.d/S50crond ] && /etc/init.d/S50crond stop >/dev/null 2>&1 || true
 
 		# Launch bounded boot/handshake telemetry (6 snapshots x 15s = 90s) only when AAWG_ENABLE_DEBUG_LOG=1
 		if [ "$AAWG_ENABLE_DEBUG_LOG" = "1" ]; then

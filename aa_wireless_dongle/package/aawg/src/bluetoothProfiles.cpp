@@ -247,6 +247,7 @@ void AAWirelessProfile::NewConnection(DBus::Path path, std::shared_ptr<DBus::Fil
 
     BluetoothHandler::instance().notifyHandoffStarted();
     AAWirelessLauncher(fd->descriptor()).launch();
+    sync();
     Logger::instance()->info("Bluetooth launch sequence completed\n");
 }
 

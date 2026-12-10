@@ -24,24 +24,37 @@ case "$1" in
 		done
 
 		# Ensure Wi-Fi and Bluetooth radios are not soft-blocked by rfkill before S40.
-		# Bring hci0 UP before S40bluetooth starts bluetoothd: in Linux 6.6.28,
-		# hci_power_on_sync() closes hci0 after HCI_AUTO_OFF_TIMEOUT (2s), and
+		# Bring hci0 UP via btmgmt before S40bluetooth starts bluetoothd: in Linux 6.6.28,
 		# MGMT_OP_REMOVE_ADV_MONITOR / REMOVE_UUID / ADD_UUID use hci_cmd_sync_queue()
 		# which fails with -ENETDOWN (0x03) unless HCI_RUNNING is set.
 		rfkill unblock wifi 2>/dev/null || true
 		rfkill unblock bluetooth 2>/dev/null || true
-		hciconfig hci0 up 2>/dev/null || true
+		BT_WAIT=0
+		while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$BT_WAIT" -lt 15 ]; do
+			sleep 0.2
+			BT_WAIT=$((BT_WAIT + 1))
+		done
+		btmgmt --index 0 power on >/dev/null 2>&1 || hciconfig hci0 up 2>/dev/null || true
 
-		# Normalize CTKD-generated LE AddressType in /var/lib/bluetooth/*/*/info so
-		# BlueZ 5.79 load_ltks()/load_irks() pass BDADDR_LE_PUBLIC instead of
-		# BDADDR_BREDR (0) or BDADDR_LE_RANDOM on IEEE public MACs (preventing 0x0d).
+		# Normalize LE AddressType in /var/lib/bluetooth/*/*/info (both CTKD devices
+		# and cached BLE-only peripherals with IEEE public MACs) so BlueZ 5.79 passes
+		# BDADDR_LE_PUBLIC instead of BDADDR_BREDR (0) or BDADDR_LE_RANDOM.
 		for info_file in /var/lib/bluetooth/*/*/info; do
 			[ -f "$info_file" ] || continue
-			if grep -qE '^\[(LongTermKey|SlaveLongTermKey|PeripheralLongTermKey|IdentityResolvingKey)\]' "$info_file" 2>/dev/null; then
-				if grep -q '^AddressType=static' "$info_file" 2>/dev/null; then
-					sed -i 's/^AddressType=static/AddressType=public/' "$info_file" 2>/dev/null || true
-				elif ! grep -q '^AddressType=' "$info_file" 2>/dev/null; then
-					sed -i '/^\[General\]/a AddressType=public' "$info_file" 2>/dev/null || true
+			dev_dir=$(basename "$(dirname "$info_file")")
+			first_hex=$(printf '%s' "$dev_dir" | cut -c1)
+			is_static_rand=0
+			case "$first_hex" in
+				[CcDdEeFf]) is_static_rand=1 ;;
+			esac
+			if grep -qE '^\[(LongTermKey|SlaveLongTermKey|PeripheralLongTermKey|IdentityResolvingKey)\]' "$info_file" 2>/dev/null || \
+			   grep -q '^SupportedTechnologies=LE;$' "$info_file" 2>/dev/null; then
+				if [ "$is_static_rand" = "0" ]; then
+					if grep -q '^AddressType=static' "$info_file" 2>/dev/null; then
+						sed -i 's/^AddressType=static/AddressType=public/' "$info_file" 2>/dev/null || true
+					elif ! grep -q '^AddressType=' "$info_file" 2>/dev/null; then
+						sed -i '/^\[General\]/a AddressType=public' "$info_file" 2>/dev/null || true
+					fi
 				fi
 			fi
 		done

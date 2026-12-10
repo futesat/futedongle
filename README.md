@@ -60,12 +60,12 @@ flowchart TD
 | Order | Init Script / Binary | Responsibility |
 | :--- | :--- | :--- |
 | `S36` | `S36usb_gadget` (`/usr/sbin/umtprd`) | Initializes USB ConfigFS gadgets (`default` MTP and `accessory` AOAP) and binds the default gadget immediately to prevent the car's MIB3 infotainment from cutting USB power after 20–30s. |
-| `S38` | `S38garage_opener` (`/usr/bin/garage_udp_send`) | Probes garage Wi-Fi availability at boot and keeps the link up when in range. Called with `fire` by `gte_telemetryd` on Car `START`, and with `release` by `S43garage_gate` on hold timeout. |
-| `S39` | `S39hostapd_conf` | Generates `/var/run/hostapd.conf` for the 5 GHz (`hw_mode=a`, `channel=36`, `HT40+`) or 2.4 GHz Android Auto access point. |
-| `S40` | `S40network` | Brings up `lo` and `wlan0` (`10.0.0.1/24`) and launches `hostapd` (skipped while `/var/run/garage_hold` exists). |
-| `S41` | `S41bluetooth` | Loads Broadcom `hci_uart` firmware (`BCM4345C0.hcd`), brings `hci0` UP synchronously, and starts `bluetoothd`. |
+| `S38` | `S38garage_opener` (`/usr/bin/garage_udp_send`) | Probes garage Wi-Fi availability at boot (fast-pathing the cached channel in `/persist/garage_wifi_cache`) and keeps the link up when in range. Called with `fire` by `gte_telemetryd` on Car `START`, and with `release` by `S43garage_gate` on hold timeout. |
+| `S39` | `S39hostapd_conf` | Powers `hci0` UP via `btmgmt`, normalizes cached BLE `AddressType`, and generates `/var/run/hostapd.conf` for the 5 GHz (`hw_mode=a`, `channel=36`, `VHT80`) or 2.4 GHz Android Auto access point. |
+| `S40` | `S40network` | Initializes loopback networking (`lo`); `wlan0` is deferred to `S43garage_gate` so garage holds never trigger a network init failure. |
+| `S41` | `S41bluetooth` | Loads Broadcom `hci_uart` firmware (`BCM4345C0.hcd`), auto-enables `hci0`, and starts `bluetoothd`. |
 | `S42` | `S42gte_telemetry` (`/usr/bin/gte_telemetryd`) | Supervises the BLE OBD-II & VW MQB UDS telemetry daemon and Car-`START` garage trigger monitor (launched early right after Bluetooth). |
-| `S43` | `S43garage_gate` | If the garage Wi-Fi was found at boot, blocks the rest of the boot (no Android Auto AP, no phone Bluetooth, no `aawgd`) while `wlan0` stays associated with the garage AP, until Car `START` sends the UDP trigger or `AAWG_GARAGE_HOLD_TIMEOUT_SEC` expires; then brings up the 5 GHz AP. |
+| `S43` | `S43garage_gate` | If the garage Wi-Fi was found at boot, blocks the rest of the boot with a slow `ACT` LED blink while `wlan0` stays associated with the garage AP until Car `START` sends the UDP trigger or `AAWG_GARAGE_HOLD_TIMEOUT_SEC` expires; then brings up the 5 GHz AP (with automatic 20 MHz fallback). |
 | `S80` | `S80dnsmasq` | Runs `dnsmasq` with `no-ping` for sub-100ms `DHCPOFFER` leases (`10.0.0.10` – `10.0.0.50`) and captive DNS aliases (`futedongle.local`, `dongle.local`). |
 | `S93` | `S93aawgd` (`/usr/bin/aawgd`) | Supervises the core Android Auto Wireless C++ daemon and embedded HTTP Web Portal (`0.0.0.0:80`). |
 
@@ -260,7 +260,11 @@ Configuration is loaded from `/etc/aawgd.conf`, overridden by `/boot/aawgd.conf`
 
 ## Troubleshooting
 
-### Checking Live Telemetry & Logs
+### Checking Live Telemetry, LED Status & Logs
+- **Raspberry Pi `ACT` LED Status Patterns**:
+  - **Slow blink (`1s ON / 1s OFF`)**: Holding in `garage_hold` waiting for the Car `START` button.
+  - **Double-blink (`blink-blink ... pause`)**: Waiting or searching for a paired Android phone over Bluetooth.
+  - **Solid ON**: Wireless Android Auto `TCP <-> USB` proxy actively forwarding.
 1. While your phone is connected to the `futedongle` Wi-Fi network (note: disable Mobile Data temporarily if your phone routes `10.0.0.1` over cellular, or browse to `http://10.0.0.1`), open the **Status**, **Car**, or **Logs** tab.
 2. Check the **Vgate iCar Pro 2S BLE** badge in the **Car** tab:
    - `Connected (IOS-Vlink)`: Active BLE GATT link and live MQB CAN polling.

@@ -359,12 +359,24 @@
   <main>
     <!-- TAB 1: LIVE STATUS -->
     <section id="tab-status" class="tab active">
+      <div id="bt-unpaired-banner" class="card" style="display:none;border-color:var(--warn);background:rgba(245,158,11,0.08);">
+        <h2 style="color:var(--warn);margin-bottom:6px;">No Paired Phone Found</h2>
+        <p style="font-size:0.84rem;">
+          Pair your Android phone over <strong>Bluetooth</strong> to <strong id="bt-banner-alias">futedongle</strong> to start Wireless Android Auto.
+          If you reflashed the SD card or reset Bluetooth, forget <strong id="bt-banner-alias2">futedongle</strong> on your phone first and pair again.
+        </p>
+      </div>
+
       <div class="card">
         <h2>Android Auto &amp; MIB3 USB Link</h2>
         <div class="grid">
           <div class="metric">
             <div class="label">AA TCP Proxy (:5288)</div>
             <div class="value" id="st-proxy">-</div>
+          </div>
+          <div class="metric">
+            <div class="label">Bluetooth Phone Link</div>
+            <div class="value" id="st-bt">-</div>
           </div>
           <div class="metric">
             <div class="label">aawgd Daemon</div>
@@ -382,11 +394,29 @@
             <div class="label">Garage Door Trigger</div>
             <div class="value" id="st-garage">-</div>
           </div>
-          <div class="metric">
+          <div class="metric" style="grid-column: span 2;">
             <div class="label">Vgate iCar Pro 2S BLE</div>
             <div class="value" id="st-obd">-</div>
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>Paired Bluetooth Phones (/persist/bluetooth)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Phone</th>
+              <th>MAC</th>
+              <th>Trust</th>
+            </tr>
+          </thead>
+          <tbody id="st-bt-devices">
+            <tr>
+              <td colspan="3" style="color:var(--muted);">No paired Bluetooth phones</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div class="card">
@@ -818,6 +848,12 @@
       return s + 's';
     }
 
+    function escHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[ch]));
+    }
+
     async function fetchStatus() {
       try {
         const res = await fetch('/api/v1/status');
@@ -829,9 +865,27 @@
         document.getElementById('hdr-sub').textContent =
           (d.tcp_proxy_active ? 'AA Active' : 'Standby') + ' • ' + d.soc_temp_c.toFixed(1) + '°C';
 
+        const btAlias = d.bt_alias || 'futedongle';
+        const pairedCount = d.bt_paired_count ?? 0;
+        const unpairedBanner = document.getElementById('bt-unpaired-banner');
+        if (pairedCount === 0 && !d.tcp_proxy_active) {
+          document.getElementById('bt-banner-alias').textContent = btAlias;
+          document.getElementById('bt-banner-alias2').textContent = btAlias;
+          unpairedBanner.style.display = 'block';
+        } else {
+          unpairedBanner.style.display = 'none';
+        }
+
         document.getElementById('st-proxy').innerHTML = d.tcp_proxy_active
           ? '<span class="badge ok">Forwarding</span>'
           : '<span class="badge warn">Waiting for Phone</span>';
+        document.getElementById('st-bt').innerHTML = d.tcp_proxy_active
+          ? '<span class="badge ok">Handoff Complete</span>'
+          : (pairedCount > 0
+              ? '<span class="badge ok">' + pairedCount + ' Paired (' + escHtml(btAlias) + ')</span>'
+              : (d.bt_pairable
+                  ? '<span class="badge err">0 Paired • Pair to ' + escHtml(btAlias) + '</span>'
+                  : '<span class="badge warn">0 Paired (Held)</span>'));
         document.getElementById('st-aawgd').innerHTML = d.aawgd_running
           ? '<span class="badge ok">Running</span>'
           : '<span class="badge err">Stopped</span>';
@@ -862,10 +916,21 @@
         document.getElementById('st-uptime').textContent =
           fmtUptime(d.uptime_sec) + ' • ' + Math.round((d.mem_available_kb || 0) / 1024) + ' MB free';
 
+        const btTbody = document.getElementById('st-bt-devices');
+        if (d.bt_paired_devices && d.bt_paired_devices.length > 0) {
+          btTbody.innerHTML = d.bt_paired_devices.map(p =>
+            '<tr><td>' + escHtml(p.name) + '</td><td>' + escHtml(p.mac) + '</td><td>' +
+            (p.trusted ? '<span class="badge ok">Trusted</span>' : '<span class="badge warn">Paired</span>') +
+            '</td></tr>'
+          ).join('');
+        } else {
+          btTbody.innerHTML = '<tr><td colspan="3" style="color:var(--warn);">No paired phones — pair via Bluetooth to "' + escHtml(btAlias) + '"</td></tr>';
+        }
+
         const tbody = document.getElementById('st-leases');
         if (d.dhcp_leases && d.dhcp_leases.length > 0) {
           tbody.innerHTML = d.dhcp_leases.map(l =>
-            '<tr><td>' + l.ip + '</td><td>' + l.hostname + '</td><td>' + l.mac + '</td></tr>'
+            '<tr><td>' + escHtml(l.ip) + '</td><td>' + escHtml(l.hostname) + '</td><td>' + escHtml(l.mac) + '</td></tr>'
           ).join('');
         } else {
           tbody.innerHTML = '<tr><td colspan="3" style="color:var(--muted);">No active DHCP leases</td></tr>';
