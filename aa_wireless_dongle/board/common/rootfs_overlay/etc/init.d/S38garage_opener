@@ -47,6 +47,8 @@ log_info() {
 }
 
 kill_wpa_and_wait() {
+	iw dev wlan0 scan abort >/dev/null 2>&1 || true
+
 	if [ -f "$WPA_PIDFILE" ]; then
 		WPA_PID="$(cat "$WPA_PIDFILE" 2>/dev/null)"
 		if [ -n "$WPA_PID" ]; then
@@ -58,7 +60,7 @@ kill_wpa_and_wait() {
 	killall -q wpa_supplicant 2>/dev/null || true
 
 	W_CNT=0
-	while pidof wpa_supplicant >/dev/null 2>&1 && [ "$W_CNT" -lt 15 ]; do
+	while pidof wpa_supplicant >/dev/null 2>&1 && [ "$W_CNT" -lt 25 ]; do
 		sleep 0.1
 		W_CNT=$((W_CNT + 1))
 	done
@@ -200,10 +202,66 @@ load_garage_config() {
 	SCAN_SSID=0
 	[ "$HIDDEN" = "1" ] && SCAN_SSID=1
 
+	SCAN_FREQS=""
 	FULL_FREQ_LIST=""
 	if [ "$BAND" = "2.4" ]; then
-		FULL_FREQ_LIST="freq_list=2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472"
+		SCAN_FREQS="2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472"
+		FULL_FREQ_LIST="freq_list=${SCAN_FREQS}"
 	fi
+}
+
+# Synchronous nl80211 active probe scan that completes cleanly in firmware
+# without spawning/killing wpa_supplicant mid-escan (preventing brcmfmac -110).
+scan_for_garage_ssid() {
+	REQ_FREQS="$1"
+	SCAN_OUT=""
+	SCAN_OK=0
+	S_TRY=0
+	while [ "$S_TRY" -lt 3 ]; do
+		if [ -n "$REQ_FREQS" ]; then
+			# shellcheck disable=SC2086
+			if SCAN_OUT=$(iw dev wlan0 scan freq $REQ_FREQS ssid "$SSID" 2>/dev/null); then
+				SCAN_OK=1
+				break
+			fi
+		else
+			if SCAN_OUT=$(iw dev wlan0 scan ssid "$SSID" 2>/dev/null); then
+				SCAN_OK=1
+				break
+			fi
+		fi
+		sleep 0.15
+		S_TRY=$((S_TRY + 1))
+	done
+	[ "$SCAN_OK" = "1" ] || return 1
+
+	FOUND_FREQ=$(printf '%s\n' "$SCAN_OUT" | awk -v target="$SSID" '
+		/^BSS [0-9a-fA-F:]+/ {
+			if (matched && freq != "") { print freq; printed = 1; exit }
+			freq = ""; matched = 0
+		}
+		/^[[:space:]]*freq:[[:space:]]*[0-9]+/ {
+			val = $2
+			sub(/\..*/, "", val)
+			freq = val
+		}
+		/^[[:space:]]*SSID:[[:space:]]*/ {
+			line = $0
+			sub(/^[[:space:]]*SSID:[[:space:]]*/, "", line)
+			if (line == target) {
+				matched = 1
+			}
+		}
+		END {
+			if (!printed && matched && freq != "") { print freq }
+		}
+	')
+
+	case "$FOUND_FREQ" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$FOUND_FREQ"
+	return 0
 }
 
 probe_garage_at_boot() {
@@ -244,26 +302,24 @@ probe_garage_at_boot() {
 	fi
 
 	# Wait up to 5s for the shared CYW43455 Bluetooth controller (hci0) to finish
-	# downloading its BCM4345C0 .hcd firmware patch over UART before wlan0 starts
-	# active 2.4 GHz scanning on the shared radio/antenna.
+	# downloading its BCM4345C0 .hcd firmware patch over UART ("build 0000" ->
+	# "build 0382") before wlan0 starts active 2.4 GHz scanning on the shared radio.
+	# Leave hci0 quiescent until S39hostapd_conf so BT does not contend during Wi-Fi scan.
 	rfkill unblock bluetooth 2>/dev/null || true
 	BT_WAIT=0
 	while [ "$BT_WAIT" -lt 25 ]; do
-		if [ -d /sys/class/bluetooth/hci0 ] && dmesg 2>/dev/null | grep -q "BCM4345C0.*build [1-9]"; then
+		if [ -d /sys/class/bluetooth/hci0 ] && dmesg 2>/dev/null | grep -qE "BCM434.*build [0-9]*[1-9]"; then
 			break
 		fi
 		sleep 0.2
 		BT_WAIT=$((BT_WAIT + 1))
 	done
-	rfkill unblock bluetooth 2>/dev/null || true
-	btmgmt --index 0 power on >/dev/null 2>&1 || hciconfig hci0 up 2>/dev/null || true
-	sleep 0.2
 
 	GARAGE_TOUCHED_WLAN0=1
 	trap 'trap "" EXIT INT TERM; cleanup; exit 0' EXIT INT TERM
 
 	MAIN_PID=$$
-	HARD_LIMIT=$((TIMEOUT_SEC + 5))
+	HARD_LIMIT=$((TIMEOUT_SEC + 8))
 	(
 		trap 'kill "$SPID" 2>/dev/null || true; exit 0' TERM INT
 		sleep "$HARD_LIMIT" &
@@ -281,6 +337,7 @@ probe_garage_at_boot() {
 	fi
 	ip link set wlan0 up 2>/dev/null || true
 	iw dev wlan0 set power_save off 2>/dev/null || true
+	sleep 0.1
 
 	CACHED_SSID=""
 	CACHED_FREQ=""
@@ -293,40 +350,41 @@ probe_garage_at_boot() {
 		[ "$CACHED_SSID" != "$SSID" ] && CACHED_FREQ=""
 	fi
 
-	CONNECTED=0
+	FOUND_FREQ=""
 	if [ -n "$CACHED_FREQ" ]; then
-		write_wpa_conf "freq_list=${CACHED_FREQ}"
-		rm -f "$WPA_LOG"
-		log_info "Probing garage Wi-Fi '${SSID}' on cached ${CACHED_FREQ} MHz (fast 2s probe)..."
-		if wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 && \
-		   wait_for_wpa_connection 20; then
-			CONNECTED=1
-		else
-			kill_wpa_and_wait
-			FALLBACK_SEC="$TIMEOUT_SEC"
-			[ "$FALLBACK_SEC" -gt 3 ] && FALLBACK_SEC=3
-			write_wpa_conf "$FULL_FREQ_LIST"
-			rm -f "$WPA_LOG"
-			if wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 && \
-			   wait_for_wpa_connection $((FALLBACK_SEC * 10)); then
-				CONNECTED=1
-			fi
-		fi
-	else
-		write_wpa_conf "$FULL_FREQ_LIST"
-		rm -f "$WPA_LOG"
-		log_info "Probing garage Wi-Fi '${SSID}' at boot (hidden=${SCAN_SSID}, band=${BAND}, timeout=${TIMEOUT_SEC}s)..."
-		if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
-			log_info "Failed to launch wpa_supplicant during boot probe."
-			return 0
-		fi
-		if wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
-			CONNECTED=1
-		fi
+		log_info "Scanning garage Wi-Fi '${SSID}' on cached ${CACHED_FREQ} MHz..."
+		FOUND_FREQ=$(scan_for_garage_ssid "$CACHED_FREQ") || FOUND_FREQ=""
+	fi
+
+	if [ -z "$FOUND_FREQ" ]; then
+		log_info "Scanning garage Wi-Fi '${SSID}' on band=${BAND}..."
+		FOUND_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || FOUND_FREQ=""
+	fi
+
+	if [ -z "$FOUND_FREQ" ]; then
+		sleep 0.15
+		FOUND_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || FOUND_FREQ=""
+	fi
+
+	if [ -z "$FOUND_FREQ" ]; then
+		log_info "Garage Wi-Fi '${SSID}' not in range at boot; garage trigger disarmed for this drive."
+		return 0
+	fi
+
+	log_info "Garage Wi-Fi '${SSID}' found on ${FOUND_FREQ} MHz; associating (timeout=${TIMEOUT_SEC}s)..."
+	write_wpa_conf "freq_list=${FOUND_FREQ}"
+	rm -f "$WPA_LOG"
+	CONNECTED=0
+	if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
+		log_info "Failed to launch wpa_supplicant during boot probe."
+		return 0
+	fi
+	if wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
+		CONNECTED=1
 	fi
 
 	if [ "$CONNECTED" != "1" ]; then
-		log_info "Garage Wi-Fi '${SSID}' not in range at boot; garage trigger disarmed for this drive."
+		log_info "Association to garage Wi-Fi '${SSID}' on ${FOUND_FREQ} MHz timed out; garage trigger disarmed for this drive."
 		return 0
 	fi
 
@@ -436,8 +494,19 @@ fire_garage_at_runtime() {
 	if ! wait_for_wpa_connection 20; then
 		log_info "Held garage link dropped; re-associating with '${SSID}'..."
 		kill_wpa_and_wait
+		REASSOC_FREQ=""
+		if [ -n "${GARAGE_FREQ:-}" ]; then
+			REASSOC_FREQ=$(scan_for_garage_ssid "$GARAGE_FREQ") || REASSOC_FREQ=""
+		fi
+		if [ -z "$REASSOC_FREQ" ]; then
+			REASSOC_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || REASSOC_FREQ=""
+		fi
 		rm -f "$WPA_LOG"
-		write_wpa_conf "${GARAGE_FREQ:+freq_list=${GARAGE_FREQ}}"
+		if [ -n "$REASSOC_FREQ" ]; then
+			write_wpa_conf "freq_list=${REASSOC_FREQ}"
+		else
+			write_wpa_conf "$FULL_FREQ_LIST"
+		fi
 		if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 || \
 		   ! wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
 			log_info "Failed to re-associate with '${SSID}'; releasing Android Auto radios without opening."

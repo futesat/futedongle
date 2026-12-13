@@ -209,14 +209,20 @@ void BluetoothHandler::clearHandoffInProgress() {
     m_lastHandoffTimestampMs.store(0);
 }
 
+bool BluetoothHandler::isHandoffInProgress() const {
+    int64_t lastHandoff = m_lastHandoffTimestampMs.load();
+    return (lastHandoff > 0 && (currentTimeMs() - lastHandoff) < 15000);
+}
+
 bool BluetoothHandler::connectDevice() {
     if (access("/var/run/garage_firing", F_OK) == 0) {
         Logger::instance()->info("Garage Wi-Fi burst in progress, pausing Bluetooth paging\n");
         return true;
     }
 
-    int64_t lastHandoff = m_lastHandoffTimestampMs.load();
-    if (lastHandoff > 0 && (currentTimeMs() - lastHandoff) < 10000) {
+    if (isHandoffInProgress()) {
+        m_aclConnectedSinceMs = 0;
+        m_aclConnectedPath.clear();
         Logger::instance()->info("Bluetooth handoff in progress, waiting for Wi-Fi TCP connection\n");
         return true;
     }
@@ -239,7 +245,8 @@ bool BluetoothHandler::connectDevice() {
 
     DBus::ManagedObjects objects = getBluezObjects();
 
-    std::vector<std::string> device_paths;
+    std::vector<std::string> connected_paths;
+    std::vector<std::string> disconnected_paths;
     for (auto const& [path, interfaces]: objects) {
         for (auto const& [interface, properties]: interfaces) {
             if (interface == INTERFACE_BLUEZ_DEVICE) {
@@ -273,12 +280,25 @@ bool BluetoothHandler::connectDevice() {
                     continue;
                 }
 
-                device_paths.push_back(path);
+                bool devIsConnected = false;
+                if (auto it = properties.find("Connected"); it != properties.end()) {
+                    try { devIsConnected = it->second.to_bool(); } catch (...) {}
+                }
+                if (devIsConnected) {
+                    connected_paths.push_back(path);
+                } else {
+                    disconnected_paths.push_back(path);
+                }
             }
         }
     }
 
+    std::vector<std::string> device_paths = connected_paths;
+    device_paths.insert(device_paths.end(), disconnected_paths.begin(), disconnected_paths.end());
+
     if (!device_paths.size()) {
+        m_aclConnectedSinceMs = 0;
+        m_aclConnectedPath.clear();
         Logger::instance()->info("Did not find any paired bluetooth device\n");
         return false;
     }
@@ -288,16 +308,45 @@ bool BluetoothHandler::connectDevice() {
 
     Logger::instance()->info("Found %d paired bluetooth devices\n", device_paths.size());
 
+    constexpr int DBUS_CONNECT_TIMEOUT_MS = 7500;
+    constexpr int DBUS_DISCONNECT_TIMEOUT_MS = 5000;
+    constexpr int64_t ACL_HANDOFF_GRACE_MS = 15000;
+
     for (const std::string &device_path: device_paths) {
-        Logger::instance()->info("Trying to connect bluetooth device at path: %s\n", device_path.c_str());
+        if (isHandoffInProgress()) {
+            m_aclConnectedSinceMs = 0;
+            m_aclConnectedPath.clear();
+            return true;
+        }
 
         std::shared_ptr<DBus::ObjectProxy> bluezDevice = m_connection->create_object_proxy(BLUEZ_BUS_NAME, device_path);
-        DBus::MethodProxy connectDeviceAll = *(bluezDevice->create_method<void()>(INTERFACE_BLUEZ_DEVICE, "Connect"));
-        DBus::MethodProxy connectProfile = *(bluezDevice->create_method<void(std::string)>(INTERFACE_BLUEZ_DEVICE, "ConnectProfile"));
-        DBus::MethodProxy disconnect = *(bluezDevice->create_method<void()>(INTERFACE_BLUEZ_DEVICE, "Disconnect"));
+        auto connectDeviceAllMethod = bluezDevice->create_method<void()>(INTERFACE_BLUEZ_DEVICE, "Connect");
+        auto connectProfileMethod = bluezDevice->create_method<void(std::string)>(INTERFACE_BLUEZ_DEVICE, "ConnectProfile");
+        auto disconnectMethod = bluezDevice->create_method<void()>(INTERFACE_BLUEZ_DEVICE, "Disconnect");
 
         std::shared_ptr<DBus::PropertyProxy<bool>> deviceConnected = bluezDevice->create_property<bool>(INTERFACE_BLUEZ_DEVICE, "Connected");
         std::shared_ptr<DBus::PropertyProxy<bool>> deviceTrusted = bluezDevice->create_property<bool>(INTERFACE_BLUEZ_DEVICE, "Trusted");
+
+        auto callConnectProfile = [&](const std::string& uuid) {
+            std::shared_ptr<DBus::CallMessage> msg = connectProfileMethod->create_call_message();
+            *msg << uuid;
+            connectProfileMethod->call(msg, DBUS_CONNECT_TIMEOUT_MS);
+        };
+        auto callConnectAll = [&]() {
+            std::shared_ptr<DBus::CallMessage> msg = connectDeviceAllMethod->create_call_message();
+            connectDeviceAllMethod->call(msg, DBUS_CONNECT_TIMEOUT_MS);
+        };
+        auto callDisconnect = [&]() {
+            std::shared_ptr<DBus::CallMessage> msg = disconnectMethod->create_call_message();
+            disconnectMethod->call(msg, DBUS_DISCONNECT_TIMEOUT_MS);
+        };
+        auto checkIsConnected = [&]() -> bool {
+            try {
+                return (deviceConnected && deviceConnected->value());
+            } catch (...) {
+                return false;
+            }
+        };
 
         try {
             if (deviceTrusted && !deviceTrusted->value()) {
@@ -306,35 +355,99 @@ bool BluetoothHandler::connectDevice() {
                 sync();
             }
 
-            const bool isConnected = (deviceConnected && deviceConnected->value());
-            if (isConnected) {
-                if (m_triedDirectConnect) {
-                    Logger::instance()->info("Bluetooth device already connected without handoff, cycling connection\n");
-                    disconnect();
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                } else {
-                    Logger::instance()->info("Bluetooth device already connected, requesting HSP profile without disconnecting\n");
-                    m_triedDirectConnect = true;
+            if (checkIsConnected()) {
+                if (m_aclConnectedPath != device_path || m_aclConnectedSinceMs == 0) {
+                    m_aclConnectedPath = device_path;
+                    m_aclConnectedSinceMs = currentTimeMs();
+                    Logger::instance()->info(
+                        "Bluetooth ACL already connected at %s, waiting for AA Wireless RFCOMM\n",
+                        device_path.c_str());
+                    anyConnected = true;
+                    if (!isDongleMode) {
+                        return true;
+                    }
+                    continue;
                 }
-            } else {
-                m_triedDirectConnect = true;
+
+                const int64_t elapsedMs = currentTimeMs() - m_aclConnectedSinceMs;
+                if (elapsedMs < ACL_HANDOFF_GRACE_MS) {
+                    Logger::instance()->info(
+                        "Bluetooth ACL active at %s (%lld ms), waiting for AA Wireless RFCOMM\n",
+                        device_path.c_str(), static_cast<long long>(elapsedMs));
+                    anyConnected = true;
+                    if (!isDongleMode) {
+                        return true;
+                    }
+                    continue;
+                }
+
+                Logger::instance()->info(
+                    "Bluetooth device at %s connected for %lld ms without handoff, disconnecting cleanly\n",
+                    device_path.c_str(), static_cast<long long>(elapsedMs));
+                m_aclConnectedSinceMs = 0;
+                m_aclConnectedPath.clear();
+                try {
+                    callDisconnect();
+                } catch (DBus::Error&) {}
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                return false;
             }
 
+            if (m_aclConnectedPath == device_path) {
+                m_aclConnectedSinceMs = 0;
+                m_aclConnectedPath.clear();
+            }
+
+            Logger::instance()->info("Trying to connect bluetooth device at path: %s\n", device_path.c_str());
+
             if (isDongleMode) {
-                connectProfile("");
+                callConnectProfile("");
             } else {
                 try {
-                    connectProfile(HSP_AG_UUID);
+                    callConnectProfile(HSP_AG_UUID);
                 } catch (DBus::Error& hspErr) {
+                    if (isHandoffInProgress()) {
+                        return true;
+                    }
+                    if (checkIsConnected()) {
+                        m_aclConnectedPath = device_path;
+                        m_aclConnectedSinceMs = currentTimeMs();
+                        Logger::instance()->info(
+                            "Bluetooth ACL connected at %s (HSP refused; waiting for AA Wireless RFCOMM)\n",
+                            device_path.c_str());
+                        return true;
+                    }
+
                     std::string errMsg = hspErr.what() ? hspErr.what() : "";
                     if (errMsg.find("page-timeout") != std::string::npos ||
-                        errMsg.find("Host is down") != std::string::npos) {
+                        errMsg.find("Host is down") != std::string::npos ||
+                        errMsg.find("Did not receive a response") != std::string::npos ||
+                        errMsg.find("NoReply") != std::string::npos ||
+                        errMsg.find("TimedOut") != std::string::npos) {
                         throw;
                     }
                     Logger::instance()->info("ConnectProfile(HSP_AG) failed (%s), falling back to Device1.Connect()\n", errMsg.c_str());
-                    connectDeviceAll();
+                    try {
+                        callConnectAll();
+                    } catch (DBus::Error&) {
+                        if (isHandoffInProgress()) {
+                            return true;
+                        }
+                        if (checkIsConnected()) {
+                            m_aclConnectedPath = device_path;
+                            m_aclConnectedSinceMs = currentTimeMs();
+                            Logger::instance()->info(
+                                "Bluetooth ACL connected at %s after Connect() fallback; waiting for AA Wireless RFCOMM\n",
+                                device_path.c_str());
+                            return true;
+                        }
+                        throw;
+                    }
                 }
             }
+
+            m_aclConnectedPath = device_path;
+            m_aclConnectedSinceMs = currentTimeMs();
             Logger::instance()->info("Bluetooth connected to the device\n");
             anyConnected = true;
             if (!isDongleMode) {
@@ -355,19 +468,19 @@ bool BluetoothHandler::connectDevice() {
 
 void BluetoothHandler::retryConnectLoop(std::future<void> connectWithRetryFuture) {
     bool should_exit = false;
-    m_triedDirectConnect = false;
+    m_aclConnectedSinceMs = 0;
+    m_aclConnectedPath.clear();
     int32_t failedAttempts = 0;
 
     while (!should_exit) {
         const bool connected = connectDevice();
 
-        // When Bluetooth connects, give the phone a full 5s window to open the
-        // RFCOMM AAWirelessProfile socket before considering the link stalled.
-        // After a 5.12s outbound page timeout, pause 3s on initial retries so the
-        // phone can finish its car head-unit HFP/PBAP handshake or connect inbound.
-        int32_t retryIntervalSec = 5;
+        // While ACL/handoff is active, poll state every 3s with zero RF paging.
+        // When disconnected, retry quickly (2s) on the first 3 attempts so the
+        // phone connects rapidly right after entering the car.
+        int32_t retryIntervalSec = 3;
         if (!connected) {
-            retryIntervalSec = (failedAttempts < 3) ? 3 : 5;
+            retryIntervalSec = (failedAttempts < 3) ? 2 : 5;
             ++failedAttempts;
         } else {
             failedAttempts = 0;

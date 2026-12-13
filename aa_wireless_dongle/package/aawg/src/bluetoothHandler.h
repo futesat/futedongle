@@ -5,6 +5,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include "bluetoothCommon.h"
@@ -38,6 +39,7 @@ private:
     void setPower(bool on);
     void setPairable(bool pairable);
     void exportProfiles();
+    bool isHandoffInProgress() const;
     bool connectDevice();
 
     void startAdvertising();
@@ -48,7 +50,8 @@ private:
     std::mutex m_retryMutex;
     std::shared_ptr<std::promise<void>> connectWithRetryPromise;
     std::atomic<int64_t> m_lastHandoffTimestampMs{0};
-    bool m_triedDirectConnect{false};
+    int64_t m_aclConnectedSinceMs{0};
+    std::string m_aclConnectedPath;
 
     std::shared_ptr<DBus::Dispatcher> m_dispatcher;
     std::shared_ptr<DBus::Connection> m_connection;

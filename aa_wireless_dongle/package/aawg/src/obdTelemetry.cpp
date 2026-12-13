@@ -1019,11 +1019,11 @@ int main() {
     auto getManagedObjects = rootObj->create_method<DBus::ManagedObjects(void)>(
         INTERFACE_OBJECT_MANAGER, "GetManagedObjects");
 
-    // Wait briefly at boot so aawgd can register its profiles first; if we are in the
-    // garage waiting for the car START button, begin looking after 3s (or immediately
-    // once TCP :5288 is active).
-    // While S43garage_gate holds the boot, aawgd is not running yet: start immediately.
-    for (int i = 0; i < 6 && !g_shouldExit.load(); ++i) {
+    // While S43garage_gate holds the boot, aawgd is not running yet: start immediately
+    // so Car START is detected with zero delay.
+    // Outside the garage, yield hci0 for up to 15s (or until Android Auto TCP :5288 is
+    // established, whichever comes first) so BLE discovery never contends with phone paging.
+    for (int i = 0; i < 30 && !g_shouldExit.load(); ++i) {
         if (isTcpPortEstablished(5288) || access(GARAGE_HOLD_FLAG, F_OK) == 0) {
             break;
         }

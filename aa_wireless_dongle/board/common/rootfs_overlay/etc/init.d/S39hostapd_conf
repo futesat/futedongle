@@ -24,17 +24,21 @@ case "$1" in
 		done
 
 		# Ensure Wi-Fi and Bluetooth radios are not soft-blocked by rfkill before S40.
-		# Bring hci0 UP via btmgmt before S40bluetooth starts bluetoothd: in Linux 6.6.28,
-		# MGMT_OP_REMOVE_ADV_MONITOR / REMOVE_UUID / ADD_UUID use hci_cmd_sync_queue()
-		# which fails with -ENETDOWN (0x03) unless HCI_RUNNING is set.
+		# Bring hci0 UP directly via hciconfig (HCIDEVUP) before S40bluetooth starts
+		# bluetoothd: btmgmt power on without bluetoothd triggers HCI_AUTO_OFF_TIMEOUT
+		# (leaving Powered=1 with HCI_RUNNING=0), which causes MGMT_OP_ADD_UUID to fail
+		# with -ENETDOWN (0x03).
 		rfkill unblock wifi 2>/dev/null || true
 		rfkill unblock bluetooth 2>/dev/null || true
 		BT_WAIT=0
-		while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$BT_WAIT" -lt 15 ]; do
+		while [ "$BT_WAIT" -lt 15 ]; do
+			if [ -d /sys/class/bluetooth/hci0 ] && dmesg 2>/dev/null | grep -qE "BCM434.*build [0-9]*[1-9]"; then
+				break
+			fi
 			sleep 0.2
 			BT_WAIT=$((BT_WAIT + 1))
 		done
-		btmgmt --index 0 power on >/dev/null 2>&1 || hciconfig hci0 up 2>/dev/null || true
+		hciconfig hci0 up 2>/dev/null || true
 
 		# Normalize LE AddressType in /var/lib/bluetooth/*/*/info (both CTKD devices
 		# and cached BLE-only peripherals with IEEE public MACs) so BlueZ 5.79 passes

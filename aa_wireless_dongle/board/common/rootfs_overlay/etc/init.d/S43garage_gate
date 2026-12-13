@@ -53,8 +53,18 @@ bring_up_ap() {
 		return 0
 	fi
 	log_info "Bringing up Android Auto AP on wlan0..."
+	rm -f /var/log/hostapd 2>/dev/null || true
 	ifdown -f wlan0 >/dev/null 2>&1 || true
 	ifup wlan0 >/dev/null 2>&1 || log_info "WARNING: ifup wlan0 failed."
+	AP_WAIT=0
+	while [ "$AP_WAIT" -lt 25 ]; do
+		if grep -q "AP-ENABLED" /var/log/hostapd 2>/dev/null; then
+			break
+		fi
+		sleep 0.1
+		AP_WAIT=$((AP_WAIT + 1))
+	done
+	iw dev wlan0 set power_save off 2>/dev/null || true
 }
 
 case "$1" in
