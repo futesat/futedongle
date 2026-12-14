@@ -62,6 +62,43 @@ bool isArpResolvedOnIface(const std::string &targetIp,
   return anyCompleteOnIface;
 }
 
+struct in_addr getSubnetBroadcast(const std::string &envPath) {
+  struct in_addr bcastAddr {};
+  bcastAddr.s_addr = INADDR_BROADCAST; // 255.255.255.255 fallback
+
+  std::ifstream f(envPath);
+  if (!f.is_open()) {
+    f.open("/var/run/garage_env");
+  }
+  if (!f.is_open()) {
+    return bcastAddr;
+  }
+
+  std::string line, ipStr, maskStr;
+  while (std::getline(f, line)) {
+    if (line.rfind("GARAGE_IP=", 0) == 0) {
+      ipStr = line.substr(10);
+      if (ipStr.size() >= 2 && ipStr.front() == '"' && ipStr.back() == '"') {
+        ipStr = ipStr.substr(1, ipStr.size() - 2);
+      }
+    } else if (line.rfind("GARAGE_SUBNET=", 0) == 0) {
+      maskStr = line.substr(14);
+      if (maskStr.size() >= 2 && maskStr.front() == '"' && maskStr.back() == '"') {
+        maskStr = maskStr.substr(1, maskStr.size() - 2);
+      }
+    }
+  }
+
+  if (!ipStr.empty() && !maskStr.empty()) {
+    struct in_addr ip {}, mask {};
+    if (inet_pton(AF_INET, ipStr.c_str(), &ip) == 1 &&
+        inet_pton(AF_INET, maskStr.c_str(), &mask) == 1) {
+      bcastAddr.s_addr = (ip.s_addr & mask.s_addr) | ~mask.s_addr;
+    }
+  }
+  return bcastAddr;
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -142,45 +179,61 @@ int main(int argc, char *argv[]) {
   tv.tv_usec = 0;
   (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-  if (connect(sock, reinterpret_cast<const struct sockaddr *>(&destAddr),
-              sizeof(destAddr)) < 0) {
-    syslog(LOG_WARNING, "connect(%s:%ld) failed: %s", resolvedIp, portNum,
-           strerror(errno));
-    close(sock);
-    return 4;
+  struct sockaddr_in bcastDest = destAddr;
+  struct in_addr bcastIp = getSubnetBroadcast("/var/run/garage_dhcp.env");
+  bcastDest.sin_addr = bcastIp;
+
+  char resolvedBcast[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &bcastDest.sin_addr, resolvedBcast, sizeof(resolvedBcast));
+
+  const bool isDifferentBcast =
+      (destAddr.sin_addr.s_addr != bcastDest.sin_addr.s_addr);
+
+  auto transmitPair = [&]() {
+    (void)sendto(sock, payload, payloadLen, 0,
+                 reinterpret_cast<const struct sockaddr *>(&destAddr),
+                 sizeof(destAddr));
+    if (isDifferentBcast) {
+      (void)sendto(sock, payload, payloadLen, 0,
+                   reinterpret_cast<const struct sockaddr *>(&bcastDest),
+                   sizeof(bcastDest));
+    }
+  };
+
+  // Stage 1: Immediate transmission burst (3x spaced 35ms).
+  // Broadcast UDP bypasses ARP completely and hits the air interface instantly.
+  for (int i = 0; i < 3; ++i) {
+    transmitPair();
+    if (i < 2) {
+      usleep(35000);
+    }
   }
 
-  ssize_t sent = send(sock, payload, payloadLen, 0);
-  if (sent < 0 || static_cast<size_t>(sent) != payloadLen) {
-    syslog(LOG_WARNING, "send() failed (%zd/%zu bytes): %s", sent, payloadLen,
-           strerror(errno));
-    close(sock);
-    return 5;
-  }
-
-  // Wait up to 800ms for Layer-2 ARP resolution on `iface` so the kernel
-  // neighbor queue flushes the datagram before the interface is torn down.
-  for (int i = 0; i < 40; ++i) {
+  // Poll Layer-2 ARP resolution on `iface` up to 400ms for unicast target
+  for (int i = 0; i < 20; ++i) {
     if (isArpResolvedOnIface(resolvedIp, iface)) {
       break;
     }
     usleep(20000);
   }
 
-  // Send three additional confirmatory UDP datagrams now that Layer-2 ARP and
-  // WPA2 PTK keys are ready to guard against transient 2.4 GHz RF collisions.
-  for (int retry = 0; retry < 3; ++retry) {
-    usleep(45000);
-    if (send(sock, payload, payloadLen, 0) < 0 && errno == ECONNREFUSED) {
-      (void)send(sock, payload, payloadLen, 0);
+  // 200ms inter-stage pause to bridge transient 2.4 GHz RF collisions or channel hops
+  usleep(200000);
+
+  // Stage 2: Confirmatory staggered burst (3x spaced 40ms)
+  for (int i = 0; i < 3; ++i) {
+    transmitPair();
+    if (i < 2) {
+      usleep(40000);
     }
   }
 
-  // Allow 120ms for TX queue and 802.11 ACK completion.
+  // Allow 120ms for Wi-Fi driver TX queue and MAC ACK completion before teardown
   usleep(120000);
 
-  syslog(LOG_INFO, "Sent %zu UDP bytes (4x burst) to %s:%ld via %s", payloadLen,
-         resolvedIp, portNum, iface.c_str());
+  syslog(LOG_INFO,
+         "Sent %zu UDP bytes (6x staggered burst: unicast %s + broadcast %s:%ld) via %s",
+         payloadLen, resolvedIp, resolvedBcast, portNum, iface.c_str());
   close(sock);
   closelog();
   return 0;

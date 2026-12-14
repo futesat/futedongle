@@ -38,6 +38,9 @@ GARAGE_OPENED_ONCE_FLAG="/var/run/garage_opened_once"
 GARAGE_HOLD_FLAG="/var/run/garage_hold"
 GARAGE_PROBING_USB_FLAG="/var/run/garage_probing_usb"
 GARAGE_WATCHER_PIDFILE="/var/run/garage_watcher.pid"
+GARAGE_ARRIVAL_PIDFILE="/var/run/garage_arrival.pid"
+GARAGE_ARMED_ARRIVAL_FLAG="/var/run/garage_armed_arrival"
+GARAGE_OPENED_ARRIVAL_FLAG="/var/run/garage_opened_arrival"
 GARAGE_LOCK_DIR="/var/run/garage_lock"
 GARAGE_WIFI_CACHE="/persist/garage_wifi_cache"
 
@@ -69,6 +72,17 @@ stop_watcher() {
 			kill "$W_PID" 2>/dev/null || true
 		fi
 	fi
+}
+
+stop_arrival_monitor() {
+	if [ -f "$GARAGE_ARRIVAL_PIDFILE" ]; then
+		A_PID=$(cat "$GARAGE_ARRIVAL_PIDFILE" 2>/dev/null)
+		rm -f "$GARAGE_ARRIVAL_PIDFILE"
+		if [ -n "$A_PID" ] && [ "$A_PID" != "$$" ]; then
+			kill "$A_PID" 2>/dev/null || true
+		fi
+	fi
+	rm -f "$GARAGE_ARMED_ARRIVAL_FLAG"
 }
 
 kill_wpa_and_wait() {
@@ -315,6 +329,7 @@ load_garage_config() {
 	UDP_PAYLOAD="${AAWG_GARAGE_UDP_PAYLOAD:-OPEN_GARAGE}"
 	TIMEOUT_SEC="${AAWG_GARAGE_TIMEOUT_SEC:-5}"
 	HOLD_TIMEOUT_SEC="${AAWG_GARAGE_HOLD_TIMEOUT_SEC:-120}"
+	ARRIVAL_OPEN="${AAWG_GARAGE_ARRIVAL_OPEN:-1}"
 
 	case "$TIMEOUT_SEC" in
 		''|*[!0-9]*) TIMEOUT_SEC=5 ;;
@@ -535,6 +550,9 @@ run_usb_garage_worker() {
 		touch /var/run/garage_disarmed
 		rm -f "$GARAGE_PROBING_USB_FLAG"
 		cleanup
+		if [ "${ARRIVAL_OPEN:-1}" = "1" ]; then
+			( run_usb_arrival_monitor "$USB_IF" ) </dev/null >/dev/null 2>&1 &
+		fi
 		exit 0
 	fi
 
@@ -565,7 +583,62 @@ run_usb_garage_worker() {
 	if [ -f "$GARAGE_IN_RANGE_FLAG" ] && [ ! -f "$GARAGE_OPENED_ONCE_FLAG" ]; then
 		log_info "No Car START after ${ELAPSED}s; releasing dedicated ${USB_IF} garage link."
 		release_hold
+		if [ "${ARRIVAL_OPEN:-1}" = "1" ]; then
+			( run_usb_arrival_monitor "$USB_IF" ) </dev/null >/dev/null 2>&1 &
+		fi
 	fi
+}
+
+run_usb_arrival_monitor() {
+	USB_IF="$1"
+	[ -z "$USB_IF" ] && return 0
+	load_garage_config
+	[ "${ARRIVAL_OPEN:-1}" != "1" ] && return 0
+	[ -f "$GARAGE_OPENED_ARRIVAL_FLAG" ] && return 0
+
+	stop_arrival_monitor
+	printf '%s\n' "$$" > "$GARAGE_ARRIVAL_PIDFILE"
+	trap 'rm -f "$GARAGE_ARRIVAL_PIDFILE" "$GARAGE_ARMED_ARRIVAL_FLAG"; exit 0' EXIT INT TERM
+
+	log_info "Arrival monitor started on ${USB_IF} for '${SSID}'..."
+
+	# Phase 1: Ensure vehicle has departed the home garage (SSID not seen for 20s)
+	AWAY_TICKS=0
+	while [ "$AWAY_TICKS" -lt 4 ]; do
+		sleep 5
+		if ! scan_for_garage_ssid "$USB_IF" "$SCAN_FREQS" >/dev/null 2>&1; then
+			AWAY_TICKS=$((AWAY_TICKS + 1))
+		else
+			AWAY_TICKS=0
+		fi
+	done
+
+	touch "$GARAGE_ARMED_ARRIVAL_FLAG"
+	log_info "Vehicle departed garage; ${USB_IF} armed for arrival trigger."
+
+	# Phase 2: On the road. Scan periodically for the garage Wi-Fi
+	while [ -f "$GARAGE_ARMED_ARRIVAL_FLAG" ]; do
+		sleep 3
+		FOUND_FREQ=""
+		if [ -n "$CACHED_FREQ" ]; then
+			FOUND_FREQ=$(scan_for_garage_ssid "$USB_IF" "$CACHED_FREQ") || FOUND_FREQ=""
+		fi
+		if [ -z "$FOUND_FREQ" ]; then
+			FOUND_FREQ=$(scan_for_garage_ssid "$USB_IF" "$SCAN_FREQS") || FOUND_FREQ=""
+		fi
+
+		if [ -n "$FOUND_FREQ" ]; then
+			log_info "Arrival detected on ${USB_IF} (${FOUND_FREQ} MHz)! Triggering garage door..."
+			if connect_and_stage_garage "$USB_IF"; then
+				/usr/bin/garage_udp_send "$UDP_HOST" "$UDP_PORT" "$UDP_PAYLOAD" "$USB_IF"
+				touch "$GARAGE_OPENED_ARRIVAL_FLAG"
+				log_info "Garage door opened on arrival via ${USB_IF}!"
+				cleanup_iface "$USB_IF"
+				break
+			fi
+		fi
+	done
+	rm -f "$GARAGE_ARRIVAL_PIDFILE" "$GARAGE_ARMED_ARRIVAL_FLAG"
 }
 
 probe_garage_at_boot() {
@@ -773,6 +846,9 @@ fire_garage_at_runtime() {
 	else
 		log_info "Garage UDP send failed to ${UDP_HOST}:${UDP_PORT} via ${GARAGE_IFACE}."
 	fi
+	if [ "$GARAGE_IFACE" != "wlan0" ] && [ "${ARRIVAL_OPEN:-1}" = "1" ]; then
+		( run_usb_arrival_monitor "$GARAGE_IFACE" ) </dev/null >/dev/null 2>&1 &
+	fi
 	return 0
 }
 
@@ -800,6 +876,8 @@ case "$1" in
 		;;
 	stop)
 		stop_watcher
+		stop_arrival_monitor
+		rm -f "$GARAGE_OPENED_ARRIVAL_FLAG"
 		read_active_iface
 		if [ -f "$WPA_PIDFILE" ] || [ -f "$GARAGE_IN_RANGE_FLAG" ] || [ -f "$GARAGE_HOLD_FLAG" ]; then
 			rm -f "$GARAGE_IN_RANGE_FLAG" "$GARAGE_HOLD_FLAG" "$GARAGE_PROBING_USB_FLAG"

@@ -95,9 +95,15 @@ Afterwards the gate runs `ifup wlan0` and the 5 GHz AP comes up.
 
 ### 3. Trigger (`S38garage_opener fire`)
 `gte_telemetryd` connects via BLE to the Vgate iCar Pro 2S. While the car is only unlocked (`Klemme 30G`), Terminal 15 is OFF (`010C` returns `NO DATA` and `ATRV` is at resting `~12.2V`). The moment the driver presses `START` (even in 100% electric `E-Mode` with `0 RPM`), Terminal 15 wakes the CAN gateway (`010C` returns `410Cxxxx` or `ATRV >= 13.5V` from the HV DC-DC converter) and `gte_telemetryd` invokes `/etc/init.d/S38garage_opener fire`, which:
-1. Creates `/var/run/garage_firing` so `gte_telemetryd` pauses BLE traffic on the shared `CYW43455` radio.
-2. Sends 4 bursts of DSCP `EF` (`TOS 0xb8`, `SO_PRIORITY=6`, WMM `AC_VO`) UDP datagrams via `/usr/bin/garage_udp_send` over the **already associated** garage link (re-associating on the cached frequency only if the link dropped).
-3. Tears down client mode and removes the hold so `S43garage_gate` brings up Android Auto.
+1. Creates `/var/run/garage_firing` so `gte_telemetryd` pauses BLE traffic on the shared `CYW43455` radio (if running on `wlan0`; bypassed if using dedicated `wlan1` USB Wi-Fi).
+2. Sends a 6-packet staggered burst of DSCP `EF` (`TOS 0xb8`, `SO_PRIORITY=6`, WMM `AC_VO`) UDP datagrams to **both** the configured target IP and the Subnet Broadcast address (`x.x.x.255`) via `/usr/bin/garage_udp_send`. Broadcast UDP bypasses Layer-2 ARP resolution completely, guaranteeing instant delivery even if the receiver changed its DHCP lease.
+3. In single-Wi-Fi mode, tears down client mode and removes the hold so `S43garage_gate` brings up Android Auto. In dual-Wi-Fi mode, Android Auto on `wlan0` was already running from second zero!
+
+### 4. Arrival Trigger (`S38garage_opener arrival-monitor`)
+When an external USB Wi-Fi dongle (such as the Cudy WU650 on `wlan1`) is connected and `AAWG_GARAGE_ARRIVAL_OPEN=1`:
+- Once the car leaves the home garage (SSID not detected for 20s), the background arrival watcher arms itself.
+- While driving home, `wlan1` periodically checks for `AAWG_GARAGE_WIFI_SSID` without causing any audio stutter or frame drops on Android Auto (which runs uninterrupted on 5 GHz `wlan0`).
+- The instant you pull up to the driveway, `wlan1` associates, fires the staggered UDP burst to open the garage door, marks the arrival as completed, and powers down `wlan1` until the next trip.
 
 ---
 
@@ -237,6 +243,7 @@ Configuration is loaded from `/etc/aawgd.conf`, overridden by `/boot/aawgd.conf`
 | `AAWG_GARAGE_TIMEOUT_SEC` | `8` | Maximum association timeout (seconds) before falling back to the 5 GHz Android Auto AP. |
 | `AAWG_GARAGE_HOLD_UNTIL_START` | `1` | `1` to hold Android Auto radios until Car `START` fires the door; `0` to start the 5 GHz Android Auto AP immediately at boot without holding or opening. |
 | `AAWG_GARAGE_HOLD_TIMEOUT_SEC` | `120` | Max wait for Car `START` during the hold; on expiry the trigger is disarmed and Android Auto starts. |
+| `AAWG_GARAGE_ARRIVAL_OPEN` | `1` | `1` enables automatic garage door opening on arrival when returning home with a dedicated USB Wi-Fi dongle (`wlan1`); `0` disables arrival trigger. |
 | `AAWG_ENABLE_OBD_TELEMETRY` | `1` | `1` enables full live telemetry and trip recording; `0` connects to the Vgate BLE only while in `garage_hold` to detect Car `START`, disconnecting immediately after opening. |
 | `AAWG_OBD_BLE_MAC` | *(Auto-discover)* | Optional fixed BLE MAC address (e.g., `D2:E0:2F:8D:5C:7B`) for the Vgate iCar Pro 2S (`IOS-Vlink`) to skip BLE scanning on boot. |
 

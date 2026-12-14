@@ -424,6 +424,8 @@ std::string buildStatusJson() {
     bool garageOpenedOnce = (access("/var/run/garage_opened_once", F_OK) == 0);
     bool garageDisarmed = (access("/var/run/garage_disarmed", F_OK) == 0);
     bool garageProbingUsb = (access("/var/run/garage_probing_usb", F_OK) == 0);
+    bool garageArmedArrival = (access("/var/run/garage_armed_arrival", F_OK) == 0);
+    bool garageOpenedArrival = (access("/var/run/garage_opened_arrival", F_OK) == 0);
     std::string garageIface = readFirstLine("/var/run/garage_iface");
     if (garageIface.empty()) {
         garageIface = "wlan0";
@@ -518,6 +520,8 @@ std::string buildStatusJson() {
     out << "\"garage_hold_active\":" << (garageHoldActive ? "true" : "false") << ",";
     out << "\"garage_opened_once\":" << (garageOpenedOnce ? "true" : "false") << ",";
     out << "\"garage_disarmed\":" << (garageDisarmed ? "true" : "false") << ",";
+    out << "\"garage_armed_arrival\":" << (garageArmedArrival ? "true" : "false") << ",";
+    out << "\"garage_opened_arrival\":" << (garageOpenedArrival ? "true" : "false") << ",";
     out << "\"dhcp_leases\":" << leasesJson.str() << ",";
     out << "\"car_gps\":" << carGpsRaw << ",";
     out << "\"gte_telemetry\":" << gteTelemetryRaw;
@@ -603,17 +607,6 @@ void handleLogsEndpoint(int clientFd, const std::map<std::string, std::string>& 
     json << "{\"ok\":true,\"source\":\"" << jsonEscape(source)
          << "\",\"content\":\"" << jsonEscape(tailed) << "\"}";
     sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8", json.str());
-}
-
-std::string getConfFilePath() {
-    struct stat st;
-    if (stat(PERSIST_CONF_PATH, &st) == 0) {
-        return PERSIST_CONF_PATH;
-    }
-    if (stat(BOOT_CONF_PATH, &st) == 0) {
-        return BOOT_CONF_PATH;
-    }
-    return ETC_CONF_PATH;
 }
 
 std::string unquoteShellValue(const std::string& rawVal) {
@@ -705,7 +698,8 @@ std::map<std::string, std::string> readConfigMap() {
         {"AAWG_GARAGE_UDP_PAYLOAD", "OPEN_GARAGE"},
         {"AAWG_GARAGE_TIMEOUT_SEC", "8"},
         {"AAWG_GARAGE_HOLD_UNTIL_START", "1"},
-        {"AAWG_GARAGE_HOLD_TIMEOUT_SEC", "120"}
+        {"AAWG_GARAGE_HOLD_TIMEOUT_SEC", "120"},
+        {"AAWG_GARAGE_ARRIVAL_OPEN", "1"}
     };
 
     // Load in priority order matching system init scripts: /etc -> /boot -> /persist
@@ -847,7 +841,8 @@ void handlePostConfig(int clientFd, const std::string& body) {
                    k == "AAWG_ENABLE_OBD_TELEMETRY" ||
                    k == "AAWG_ENABLE_GARAGE_OPEN" ||
                    k == "AAWG_GARAGE_WIFI_HIDDEN" ||
-                   k == "AAWG_GARAGE_HOLD_UNTIL_START") {
+                   k == "AAWG_GARAGE_HOLD_UNTIL_START" ||
+                   k == "AAWG_GARAGE_ARRIVAL_OPEN") {
             if (val != "0" && val != "1") {
                 sendJsonError(clientFd, "400 Bad Request", k + " must be 0 or 1");
                 return;
@@ -973,7 +968,8 @@ void handlePostConfig(int clientFd, const std::string& body) {
                 << "AAWG_GARAGE_UDP_PAYLOAD=" << shellQuote(cfg["AAWG_GARAGE_UDP_PAYLOAD"]) << "\n"
                 << "AAWG_GARAGE_TIMEOUT_SEC=" << cfg["AAWG_GARAGE_TIMEOUT_SEC"] << "\n"
                 << "AAWG_GARAGE_HOLD_UNTIL_START=" << cfg["AAWG_GARAGE_HOLD_UNTIL_START"] << "\n"
-                << "AAWG_GARAGE_HOLD_TIMEOUT_SEC=" << cfg["AAWG_GARAGE_HOLD_TIMEOUT_SEC"] << "\n";
+                << "AAWG_GARAGE_HOLD_TIMEOUT_SEC=" << cfg["AAWG_GARAGE_HOLD_TIMEOUT_SEC"] << "\n"
+                << "AAWG_GARAGE_ARRIVAL_OPEN=" << cfg["AAWG_GARAGE_ARRIVAL_OPEN"] << "\n";
 
     std::string serialized = confContent.str();
     int outFd = open(tmpPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -1116,6 +1112,10 @@ void handlePostActions(int clientFd, const std::string& body) {
         (void)system("(flock -x /var/run/boot_mount.lock -c '/bin/mount -o remount,rw /boot 2>/dev/null && { echo \"=== MANUAL WEB SNAPSHOT $(date) ===\"; /usr/bin/bluetoothctl show 2>/dev/null; /sbin/ip addr 2>/dev/null; ls -la /var/run/garage_* 2>/dev/null; cat /var/run/garage_env 2>/dev/null; cat /var/log/messages 2>/dev/null; /bin/dmesg 2>/dev/null; } > /boot/car_debug.log 2>&1 && sync && /bin/mount -o remount,ro /boot 2>/dev/null') </dev/null >/dev/null 2>&1 &");
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
                          "{\"ok\":true,\"message\":\"Captured diagnostic snapshot to /boot/car_debug.log.\"}");
+    } else if (action == "open_garage_now") {
+        (void)system("(/etc/init.d/S38garage_opener fire) </dev/null >/dev/null 2>&1 &");
+        sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
+                         "{\"ok\":true,\"message\":\"Fired garage door opener command.\"}");
     } else if (action == "reboot") {
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
                          "{\"ok\":true,\"message\":\"Rebooting dongle in 1 second...\"}");
@@ -1191,6 +1191,14 @@ void handleClientConnection(int clientFd) {
     if (qPos != std::string::npos) {
         path = rawTarget.substr(0, qPos);
         queryStr = rawTarget.substr(qPos + 1);
+    }
+
+    // Captive portal / connectivity check bypass for Android & iOS (HTTP 204 No Content)
+    if (method == "GET" && (path == "/generate_204" || path == "/gen_204" ||
+                            path == "/ncsi.txt" || path == "/hotspot-detect.html" ||
+                            path == "/canonical.html")) {
+        sendHttpResponse(clientFd, "204 No Content", "text/plain", "");
+        return;
     }
 
     if (method == "GET" && (path == "/" || path == "/index.html")) {

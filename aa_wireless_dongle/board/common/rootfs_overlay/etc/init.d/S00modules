@@ -80,6 +80,27 @@ case "$1" in
 					0e8d|148f) modprobe -a rtw88_8821cu mt7601u mt76x0u mt76x2u rt2800usb 2>/dev/null || true ;;
 				esac
 			done
+
+			# Enforce interface naming: wlan0 MUST be the onboard SDIO/Broadcom chip (for Android Auto 5 GHz AP),
+			# and any USB Wi-Fi adapter MUST be wlan1 (or wlan2).
+			if [ -d /sys/class/net/wlan0 ] && [ -d /sys/class/net/wlan1 ]; then
+				dev0=$(readlink -f /sys/class/net/wlan0/device 2>/dev/null || true)
+				dev1=$(readlink -f /sys/class/net/wlan1/device 2>/dev/null || true)
+				case "$dev0" in
+					*/usb*)
+						case "$dev1" in
+							*mmc*|*sdio*)
+								logger -p daemon.notice -t S00modules "Swapping network interfaces so onboard SDIO is wlan0 and USB is wlan1..." 2>/dev/null || true
+								ip link set dev wlan0 down 2>/dev/null || true
+								ip link set dev wlan1 down 2>/dev/null || true
+								ip link set dev wlan0 name wlan_tmp 2>/dev/null || true
+								ip link set dev wlan1 name wlan0 2>/dev/null || true
+								ip link set dev wlan_tmp name wlan1 2>/dev/null || true
+								;;
+						esac
+						;;
+				esac
+			fi
 		) </dev/null >/dev/null 2>&1 &
 		;;
 	*)

@@ -462,6 +462,7 @@
       <div class="card">
         <h2>Quick Actions</h2>
         <div class="actions">
+          <button class="btn ok" onclick="runAction('open_garage_now')">Open Garage Door</button>
           <button class="btn" onclick="runAction('restart_aawgd')">Restart AAWG</button>
           <button class="btn secondary" onclick="runAction('capture_snapshot_now')">Snapshot to SD</button>
           <button class="btn secondary" onclick="runAction('clear_bt_pairings')">Clear BT Pairings</button>
@@ -775,6 +776,14 @@
             <small>Maximum seconds to wait for Car START before releasing hold without opening (10–600s).</small>
             <input type="number" name="AAWG_GARAGE_HOLD_TIMEOUT_SEC" id="cfg-garage-hold-timeout" min="10" max="600" required>
           </div>
+          <div class="form-row">
+            <label>Arrival Auto-Open via USB Wi-Fi (AAWG_GARAGE_ARRIVAL_OPEN)</label>
+            <small>Automatically opens the garage door when returning home using dedicated USB Wi-Fi wlan1 (without interrupting Android Auto).</small>
+            <select name="AAWG_GARAGE_ARRIVAL_OPEN" id="cfg-garage-arrival">
+              <option value="1">1 — Enabled (Open on return home via wlan1)</option>
+              <option value="0">0 — Disabled (Departure only)</option>
+            </select>
+          </div>
 
           <div class="section-divider">
             <h3>Passat GTE OBD-II Telemetry</h3>
@@ -892,15 +901,19 @@
         document.getElementById('st-udc').textContent = d.udc_state + ' (' + d.udc_speed + ')';
         document.getElementById('st-gadget').textContent = d.active_gadget;
         const gIf = d.garage_iface ? (' (' + escHtml(d.garage_iface) + ')') : '';
-        document.getElementById('st-garage').innerHTML = d.garage_opened_once
-          ? '<span class="badge ok">Opened This Boot' + gIf + '</span>'
-          : ((d.garage_hold_active || d.garage_in_range)
-              ? '<span class="badge warn">Armed' + gIf + ' (Wait START)</span>'
-              : (d.garage_probing
-                  ? '<span class="badge warn">Scanning' + gIf + '...</span>'
-                  : (d.garage_disarmed
-                      ? '<span class="badge">Disarmed' + gIf + '</span>'
-                      : '<span class="badge">Disarmed (Out of Range)</span>')));
+        document.getElementById('st-garage').innerHTML = d.garage_opened_arrival
+          ? '<span class="badge ok">Opened on Arrival' + gIf + '</span>'
+          : (d.garage_opened_once
+              ? '<span class="badge ok">Opened on Departure' + gIf + '</span>'
+              : (d.garage_armed_arrival
+                  ? '<span class="badge ok">Armed for Arrival' + gIf + '</span>'
+                  : ((d.garage_hold_active || d.garage_in_range)
+                      ? '<span class="badge warn">Armed' + gIf + ' (Wait START)</span>'
+                      : (d.garage_probing
+                          ? '<span class="badge warn">Scanning' + gIf + '...</span>'
+                          : (d.garage_disarmed
+                              ? '<span class="badge">Disarmed' + gIf + '</span>'
+                              : '<span class="badge">Disarmed (Out of Range)</span>')))));
         if (d.gte_telemetry) {
           const g = d.gte_telemetry;
           document.getElementById('st-obd').innerHTML = g.adapter_connected
@@ -1134,6 +1147,7 @@
         document.getElementById('cfg-garage-timeout').value = c.AAWG_GARAGE_TIMEOUT_SEC ?? '5';
         document.getElementById('cfg-garage-hold').value = c.AAWG_GARAGE_HOLD_UNTIL_START ?? '1';
         document.getElementById('cfg-garage-hold-timeout').value = c.AAWG_GARAGE_HOLD_TIMEOUT_SEC ?? '120';
+        document.getElementById('cfg-garage-arrival').value = c.AAWG_GARAGE_ARRIVAL_OPEN ?? '1';
         document.getElementById('cfg-obd').value = c.AAWG_ENABLE_OBD_TELEMETRY ?? '1';
         document.getElementById('cfg-obdmac').value = c.AAWG_OBD_BLE_MAC ?? '';
       } catch (e) {
