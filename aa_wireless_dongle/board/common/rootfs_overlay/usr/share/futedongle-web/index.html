@@ -891,13 +891,16 @@
           : '<span class="badge err">Stopped</span>';
         document.getElementById('st-udc').textContent = d.udc_state + ' (' + d.udc_speed + ')';
         document.getElementById('st-gadget').textContent = d.active_gadget;
+        const gIf = d.garage_iface ? (' (' + escHtml(d.garage_iface) + ')') : '';
         document.getElementById('st-garage').innerHTML = d.garage_opened_once
-          ? '<span class="badge ok">Opened This Boot</span>'
+          ? '<span class="badge ok">Opened This Boot' + gIf + '</span>'
           : ((d.garage_hold_active || d.garage_in_range)
-              ? '<span class="badge warn">Armed (Wait Car START)</span>'
-              : (d.garage_disarmed
-                  ? '<span class="badge">Disarmed (Timeout)</span>'
-                  : '<span class="badge">Disarmed (Out of Range)</span>'));
+              ? '<span class="badge warn">Armed' + gIf + ' (Wait START)</span>'
+              : (d.garage_probing
+                  ? '<span class="badge warn">Scanning' + gIf + '...</span>'
+                  : (d.garage_disarmed
+                      ? '<span class="badge">Disarmed' + gIf + '</span>'
+                      : '<span class="badge">Disarmed (Out of Range)</span>')));
         if (d.gte_telemetry) {
           const g = d.gte_telemetry;
           document.getElementById('st-obd').innerHTML = g.adapter_connected

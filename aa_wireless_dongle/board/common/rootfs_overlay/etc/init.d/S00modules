@@ -6,8 +6,81 @@
 case "$1" in
 	start)
 		echo "Loading kernel modules..."
-		modprobe -a brcmfmac hci_uart # Wireless drivers
+		modprobe -a brcmfmac hci_uart # Onboard wireless + Bluetooth drivers (claims wlan0 first)
 		modprobe -a dwc2 libcomposite # USB gadget drivers
+
+		# Once onboard SDIO wlan0 is registered, switch any ZeroCD USB Wi-Fi adapter
+		# (e.g. Realtek 0bda:1a2b -> 0bda:c811) and load USB Wi-Fi drivers (Cudy WU650
+		# rtw88_8821cu, mt7601u, rt2800usb) in the background so it always claims wlan1.
+		touch /var/run/usb_wifi_loading 2>/dev/null || true
+		(
+			trap 'rm -f /var/run/usb_wifi_loading' EXIT INT TERM
+			W0=0
+			while [ ! -d /sys/class/net/wlan0 ] && [ "$W0" -lt 25 ]; do
+				sleep 0.2
+				W0=$((W0 + 1))
+			done
+
+			# Allow external USB 2.0 hub ports to finish enumerating (~1.8s at boot)
+			U_WAIT=0
+			while [ "$U_WAIT" -lt 8 ]; do
+				FOUND_WIFI_USB=0
+				for udev in /sys/bus/usb/devices/*; do
+					[ -r "$udev/idVendor" ] || continue
+					vid=$(cat "$udev/idVendor" 2>/dev/null)
+					case "$vid" in
+						0bda|148f|0e8d|0cf3|2357|2001|7392|0b05)
+							FOUND_WIFI_USB=1
+							break
+							;;
+					esac
+				done
+				[ "$FOUND_WIFI_USB" = "1" ] && break
+				sleep 0.2
+				U_WAIT=$((U_WAIT + 1))
+			done
+
+			# Switch Realtek Driver-CD / ZeroCD mode (0bda:1a2b) to Wi-Fi NIC mode if present
+			for udev in /sys/bus/usb/devices/*; do
+				[ -r "$udev/idVendor" ] && [ -r "$udev/idProduct" ] || continue
+				vid=$(cat "$udev/idVendor" 2>/dev/null)
+				pid=$(cat "$udev/idProduct" 2>/dev/null)
+				if [ "$vid" = "0bda" ] && [ "$pid" = "1a2b" ] && [ -x /usr/sbin/usb_modeswitch ]; then
+					logger -p daemon.info -t S00modules "Switching Realtek USB Wi-Fi 0bda:1a2b from CD-ROM mode..." 2>/dev/null || true
+					/usr/sbin/usb_modeswitch -KW -v 0bda -p 1a2b >/dev/null 2>&1 || true
+					M_WAIT=0
+					while [ "$M_WAIT" -lt 15 ]; do
+						for rdev in /sys/bus/usb/devices/*; do
+							[ -r "$rdev/idVendor" ] && [ -r "$rdev/idProduct" ] || continue
+							rvid=$(cat "$rdev/idVendor" 2>/dev/null)
+							rpid=$(cat "$rdev/idProduct" 2>/dev/null)
+							if [ "$rvid" = "0bda" ] && [ "$rpid" != "1a2b" ]; then
+								break 2
+							fi
+						done
+						sleep 0.2
+						M_WAIT=$((M_WAIT + 1))
+					done
+					break
+				fi
+			done
+
+			# Auto-load kernel modules for USB interfaces (Buildroot runs without udev)
+			for modfile in /sys/bus/usb/devices/*/modalias; do
+				[ -r "$modfile" ] || continue
+				malias=$(cat "$modfile" 2>/dev/null)
+				[ -n "$malias" ] && modprobe -q "$malias" 2>/dev/null || true
+			done
+
+			for udev in /sys/bus/usb/devices/*; do
+				[ -r "$udev/idVendor" ] || continue
+				vid=$(cat "$udev/idVendor" 2>/dev/null)
+				case "$vid" in
+					0bda) modprobe -q rtw88_8821cu 2>/dev/null || true ;;
+					0e8d|148f) modprobe -a rtw88_8821cu mt7601u mt76x0u mt76x2u rt2800usb 2>/dev/null || true ;;
+				esac
+			done
+		) </dev/null >/dev/null 2>&1 &
 		;;
 	*)
 		echo "Usage: $0 {start}"

@@ -1,19 +1,19 @@
 #!/bin/sh
 #
-# Smart garage door opener over 2.4 GHz Wi-Fi + UDP (Hold-until-START):
-#   1. "start" (at S38 boot, before S39hostapd_conf and S40network):
-#      Probes whether the garage Wi-Fi AP is in range.
-#      - If in range: keeps wlan0 associated, caches frequency, DHCP lease and
-#        target ARP MAC, and creates /var/run/garage_hold. S43garage_gate then
-#        blocks the boot (no Android Auto AP, no phone Bluetooth, no aawgd).
-#      - If not in range: cleans up wlan0 immediately so the normal boot continues.
-#   2. "fire" (invoked by gte_telemetryd when Car START button is detected):
-#      Transmits the UDP trigger burst over the held link, cleans up wlan0, and
-#      removes /var/run/garage_hold so S43garage_gate brings up the 5 GHz AP.
-#      If the hold is no longer active (timeout expired), "fire" does nothing.
-#   3. "release" (invoked by S43garage_gate on hold timeout):
-#      Releases the held link without opening, disarms the trigger for this drive,
-#      and unblocks the boot.
+# Smart garage door opener over Wi-Fi + UDP (Dual-Wi-Fi USB wlan1 + Single-Wi-Fi wlan0 fallback):
+#   - Dual-Wi-Fi mode (external USB Wi-Fi such as Cudy WU650 on wlan1):
+#     1. "start": Probes & associates to the garage Wi-Fi asynchronously on wlan1
+#        WITHOUT creating /var/run/garage_hold. wlan0 immediately brings up the
+#        5 GHz Android Auto AP and Bluetooth so the phone connects right away.
+#     2. "fire" (on Car START via gte_telemetryd): Transmits the 4x UDP burst
+#        over wlan1 without interrupting Android Auto, then powers wlan1 down.
+#     3. "release" (if AAWG_GARAGE_HOLD_TIMEOUT_SEC expires without Car START):
+#        Tears down wlan1 without opening the door and disarms for this drive.
+#   - Single-Wi-Fi fallback (no USB Wi-Fi adapter present; shared onboard wlan0):
+#     1. "start": Probes garage Wi-Fi on wlan0; if in range, holds wlan0 and sets
+#        /var/run/garage_hold so S43garage_gate waits for Car START before AP bringup.
+#     2. "fire" / "release": Sends UDP (or releases on timeout), cleans up wlan0,
+#        and unblocks S43garage_gate to bring up the 5 GHz Android Auto AP.
 #
 
 export PATH="/sbin:/usr/sbin:/bin:/usr/bin"
@@ -32,13 +32,17 @@ UDHCPC_PIDFILE="/var/run/garage_udhcpc.pid"
 UDHCPC_SCRIPT="/var/run/garage_udhcpc.script"
 GARAGE_DHCP_ENV="/var/run/garage_dhcp.env"
 GARAGE_ENV_FILE="/var/run/garage_env"
+GARAGE_IFACE_FILE="/var/run/garage_iface"
 GARAGE_IN_RANGE_FLAG="/var/run/garage_in_range"
 GARAGE_OPENED_ONCE_FLAG="/var/run/garage_opened_once"
 GARAGE_HOLD_FLAG="/var/run/garage_hold"
+GARAGE_PROBING_USB_FLAG="/var/run/garage_probing_usb"
+GARAGE_WATCHER_PIDFILE="/var/run/garage_watcher.pid"
 GARAGE_LOCK_DIR="/var/run/garage_lock"
 GARAGE_WIFI_CACHE="/persist/garage_wifi_cache"
 
-GARAGE_TOUCHED_WLAN0=0
+GARAGE_IFACE="wlan0"
+GARAGE_TOUCHED_IFACE=0
 WATCHDOG_PID=""
 
 log_info() {
@@ -46,8 +50,30 @@ log_info() {
 	logger -p daemon.info -t garage_opener "$1" 2>/dev/null || true
 }
 
+read_active_iface() {
+	if [ -r "$GARAGE_IFACE_FILE" ]; then
+		IF_VAL=$(sed -n '1p' "$GARAGE_IFACE_FILE" 2>/dev/null)
+		if [ -n "$IF_VAL" ]; then
+			GARAGE_IFACE="$IF_VAL"
+			return 0
+		fi
+	fi
+	GARAGE_IFACE="wlan0"
+}
+
+stop_watcher() {
+	if [ -f "$GARAGE_WATCHER_PIDFILE" ]; then
+		W_PID=$(cat "$GARAGE_WATCHER_PIDFILE" 2>/dev/null)
+		rm -f "$GARAGE_WATCHER_PIDFILE"
+		if [ -n "$W_PID" ] && [ "$W_PID" != "$$" ]; then
+			kill "$W_PID" 2>/dev/null || true
+		fi
+	fi
+}
+
 kill_wpa_and_wait() {
-	iw dev wlan0 scan abort >/dev/null 2>&1 || true
+	TARGET_IF="${1:-$GARAGE_IFACE}"
+	[ -n "$TARGET_IF" ] && iw dev "$TARGET_IF" scan abort >/dev/null 2>&1 || true
 
 	if [ -f "$WPA_PIDFILE" ]; then
 		WPA_PID="$(cat "$WPA_PIDFILE" 2>/dev/null)"
@@ -79,38 +105,133 @@ stop_watchdog() {
 	fi
 }
 
-cleanup() {
-	stop_watchdog
-
-	if [ "$GARAGE_TOUCHED_WLAN0" != "1" ]; then
-		return 0
-	fi
-	GARAGE_TOUCHED_WLAN0=0
+cleanup_iface() {
+	TARGET_IF="${1:-$GARAGE_IFACE}"
+	[ -z "$TARGET_IF" ] && TARGET_IF="wlan0"
 
 	if [ -f "$UDHCPC_PIDFILE" ]; then
 		kill "$(cat "$UDHCPC_PIDFILE" 2>/dev/null)" 2>/dev/null || true
 		rm -f "$UDHCPC_PIDFILE"
 	fi
 
-	kill_wpa_and_wait
+	kill_wpa_and_wait "$TARGET_IF"
 
-	rm -f "$WPA_CONF" "$WPA_LOG" "$UDHCPC_SCRIPT" "$GARAGE_DHCP_ENV" /tmp/resolv.conf
+	rm -f "$WPA_CONF" "$WPA_LOG" "$UDHCPC_SCRIPT" "$GARAGE_DHCP_ENV" /var/run/garage_resolv.conf
 
-	iw dev wlan0 disconnect >/dev/null 2>&1 || true
-	ip route flush dev wlan0 >/dev/null 2>&1 || true
-	ip addr flush dev wlan0 >/dev/null 2>&1 || true
-	ip neigh flush dev wlan0 >/dev/null 2>&1 || true
-	ip link set wlan0 down >/dev/null 2>&1 || true
-	iw dev wlan0 set type managed >/dev/null 2>&1 || true
-
-	# Re-apply configured regulatory domain in case the 2.4 GHz AP advertised
-	# a conflicting 802.11d Country IE that could block 5 GHz Channel 36.
-	if [ -n "${AAWG_COUNTRY_CODE:-}" ]; then
-		iw reg set "${AAWG_COUNTRY_CODE}" 2>/dev/null || true
+	if [ -d "/sys/class/net/$TARGET_IF" ]; then
+		iw dev "$TARGET_IF" disconnect >/dev/null 2>&1 || true
+		ip route flush dev "$TARGET_IF" >/dev/null 2>&1 || true
+		ip addr flush dev "$TARGET_IF" >/dev/null 2>&1 || true
+		ip neigh flush dev "$TARGET_IF" >/dev/null 2>&1 || true
+		ip link set "$TARGET_IF" down >/dev/null 2>&1 || true
+		iw dev "$TARGET_IF" set type managed >/dev/null 2>&1 || true
 	fi
 
-	# Allow CYW43455 SDIO firmware state machine to settle before hostapd starts
-	sleep 0.2
+	# Only reset global cfg80211 regdomain when tearing down shared wlan0 pre-AP;
+	# never disturb phy0 regulatory state while hostapd is active on wlan0.
+	if [ "$TARGET_IF" = "wlan0" ]; then
+		if [ -n "${AAWG_COUNTRY_CODE:-}" ]; then
+			iw reg set "${AAWG_COUNTRY_CODE}" 2>/dev/null || true
+		fi
+		sleep 0.2
+	fi
+}
+
+cleanup() {
+	stop_watchdog
+
+	if [ "$GARAGE_TOUCHED_IFACE" != "1" ]; then
+		return 0
+	fi
+	GARAGE_TOUCHED_IFACE=0
+	cleanup_iface "$GARAGE_IFACE"
+}
+
+find_usb_wlan_sysfs() {
+	for netdir in /sys/class/net/wlan*; do
+		[ -e "$netdir" ] || continue
+		ifname=$(basename "$netdir")
+		devlink=$(readlink -f "$netdir/device" 2>/dev/null || true)
+		case "$devlink" in
+			*/usb*)
+				printf '%s\n' "$ifname"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+has_usb_wifi_hardware() {
+	for udev in /sys/bus/usb/devices/*; do
+		[ -r "$udev/idVendor" ] || continue
+		vid=$(cat "$udev/idVendor" 2>/dev/null)
+		case "$vid" in
+			0bda|148f|0e8d|0cf3|2357|2001|7392|0b05)
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+detect_usb_wifi_iface() {
+	FOUND_USB_IF=$(find_usb_wlan_sysfs) && [ -n "$FOUND_USB_IF" ] && {
+		printf '%s\n' "$FOUND_USB_IF"
+		return 0
+	}
+
+	# If S00modules is actively modeswitching or loading USB Wi-Fi drivers, wait briefly
+	if [ -f /var/run/usb_wifi_loading ]; then
+		L_WAIT=0
+		while [ -f /var/run/usb_wifi_loading ] && [ "$L_WAIT" -lt 40 ]; do
+			FOUND_USB_IF=$(find_usb_wlan_sysfs) && [ -n "$FOUND_USB_IF" ] && {
+				printf '%s\n' "$FOUND_USB_IF"
+				return 0
+			}
+			sleep 0.1
+			L_WAIT=$((L_WAIT + 1))
+		done
+	fi
+
+	FOUND_USB_IF=$(find_usb_wlan_sysfs) && [ -n "$FOUND_USB_IF" ] && {
+		printf '%s\n' "$FOUND_USB_IF"
+		return 0
+	}
+
+	if ! has_usb_wifi_hardware; then
+		return 1
+	fi
+
+	# Fallback direct modeswitch + module load if USB hub enumerated after S00modules
+	for udev in /sys/bus/usb/devices/*; do
+		[ -r "$udev/idVendor" ] && [ -r "$udev/idProduct" ] || continue
+		vid=$(cat "$udev/idVendor" 2>/dev/null)
+		pid=$(cat "$udev/idProduct" 2>/dev/null)
+		if [ "$vid" = "0bda" ] && [ "$pid" = "1a2b" ] && [ -x /usr/sbin/usb_modeswitch ]; then
+			/usr/sbin/usb_modeswitch -KW -v 0bda -p 1a2b >/dev/null 2>&1 || true
+			sleep 1
+			break
+		fi
+	done
+
+	for modfile in /sys/bus/usb/devices/*/modalias; do
+		[ -r "$modfile" ] || continue
+		malias=$(cat "$modfile" 2>/dev/null)
+		[ -n "$malias" ] && modprobe -q "$malias" 2>/dev/null || true
+	done
+	modprobe -q rtw88_8821cu 2>/dev/null || true
+
+	D_WAIT=0
+	while [ "$D_WAIT" -lt 30 ]; do
+		FOUND_USB_IF=$(find_usb_wlan_sysfs) && [ -n "$FOUND_USB_IF" ] && {
+			printf '%s\n' "$FOUND_USB_IF"
+			return 0
+		}
+		sleep 0.1
+		D_WAIT=$((D_WAIT + 1))
+	done
+	return 1
 }
 
 write_wpa_conf() {
@@ -146,12 +267,14 @@ case "$1" in
 			if [ -z "$FIRST_GW" ]; then
 				FIRST_GW="$gw"
 			fi
-			ip route add default via "$gw" dev "$interface" 2>/dev/null && break
+			ip route replace default via "$gw" dev "$interface" metric 200 2>/dev/null || \
+				ip route add default via "$gw" dev "$interface" 2>/dev/null || true
+			break
 		done
 		if [ -n "$dns" ]; then
-			: > /tmp/resolv.conf
+			: > /var/run/garage_resolv.conf
 			for ns in $dns; do
-				echo "nameserver $ns" >> /tmp/resolv.conf
+				echo "nameserver $ns" >> /var/run/garage_resolv.conf
 			done
 		fi
 		{
@@ -167,11 +290,12 @@ EOF
 }
 
 wait_for_wpa_connection() {
-	MAX_TICKS="$1"
+	TARGET_IF="$1"
+	MAX_TICKS="$2"
 	TICK=0
 	while [ "$TICK" -lt "$MAX_TICKS" ]; do
-		if [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && \
-		   iw dev wlan0 link 2>/dev/null | grep -q "^Connected to " && \
+		if [ "$(cat "/sys/class/net/$TARGET_IF/carrier" 2>/dev/null)" = "1" ] && \
+		   iw dev "$TARGET_IF" link 2>/dev/null | grep -q "^Connected to " && \
 		   grep -q "CTRL-EVENT-CONNECTED" "$WPA_LOG" 2>/dev/null; then
 			return 0
 		fi
@@ -190,12 +314,19 @@ load_garage_config() {
 	UDP_PORT="${AAWG_GARAGE_UDP_PORT:-9876}"
 	UDP_PAYLOAD="${AAWG_GARAGE_UDP_PAYLOAD:-OPEN_GARAGE}"
 	TIMEOUT_SEC="${AAWG_GARAGE_TIMEOUT_SEC:-5}"
+	HOLD_TIMEOUT_SEC="${AAWG_GARAGE_HOLD_TIMEOUT_SEC:-120}"
 
 	case "$TIMEOUT_SEC" in
 		''|*[!0-9]*) TIMEOUT_SEC=5 ;;
 	esac
 	[ "$TIMEOUT_SEC" -lt 2 ] && TIMEOUT_SEC=2
 	[ "$TIMEOUT_SEC" -gt 15 ] && TIMEOUT_SEC=15
+
+	case "$HOLD_TIMEOUT_SEC" in
+		''|*[!0-9]*) HOLD_TIMEOUT_SEC=120 ;;
+	esac
+	[ "$HOLD_TIMEOUT_SEC" -lt 10 ] && HOLD_TIMEOUT_SEC=10
+	[ "$HOLD_TIMEOUT_SEC" -gt 600 ] && HOLD_TIMEOUT_SEC=600
 
 	ESC_SSID=$(printf '%s' "$SSID" | sed 's/\\/\\\\/g; s/"/\\"/g')
 	ESC_PASS=$(printf '%s' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
@@ -213,19 +344,20 @@ load_garage_config() {
 # Synchronous nl80211 active probe scan that completes cleanly in firmware
 # without spawning/killing wpa_supplicant mid-escan (preventing brcmfmac -110).
 scan_for_garage_ssid() {
-	REQ_FREQS="$1"
+	SCAN_IF="$1"
+	REQ_FREQS="$2"
 	SCAN_OUT=""
 	SCAN_OK=0
 	S_TRY=0
 	while [ "$S_TRY" -lt 3 ]; do
 		if [ -n "$REQ_FREQS" ]; then
 			# shellcheck disable=SC2086
-			if SCAN_OUT=$(iw dev wlan0 scan freq $REQ_FREQS ssid "$SSID" 2>/dev/null); then
+			if SCAN_OUT=$(iw dev "$SCAN_IF" scan freq $REQ_FREQS ssid "$SSID" 2>/dev/null); then
 				SCAN_OK=1
 				break
 			fi
 		else
-			if SCAN_OUT=$(iw dev wlan0 scan ssid "$SSID" 2>/dev/null); then
+			if SCAN_OUT=$(iw dev "$SCAN_IF" scan ssid "$SSID" 2>/dev/null); then
 				SCAN_OK=1
 				break
 			fi
@@ -264,79 +396,16 @@ scan_for_garage_ssid() {
 	return 0
 }
 
-probe_garage_at_boot() {
-	rm -f "$GARAGE_IN_RANGE_FLAG" "$GARAGE_OPENED_ONCE_FLAG" "$GARAGE_ENV_FILE" "$GARAGE_DHCP_ENV" "$GARAGE_HOLD_FLAG" /var/run/garage_disarmed
-	rm -rf "$GARAGE_LOCK_DIR" 2>/dev/null || true
-
-	if [ "${AAWG_ENABLE_GARAGE_OPEN:-0}" != "1" ]; then
-		log_info "Disabled (AAWG_ENABLE_GARAGE_OPEN != 1), skipping boot probe."
-		return 0
-	fi
-
-	if [ "${AAWG_GARAGE_HOLD_UNTIL_START:-1}" = "0" ]; then
-		log_info "AAWG_GARAGE_HOLD_UNTIL_START=0; starting Android Auto AP directly without hold."
-		return 0
-	fi
-
-	load_garage_config
-
-	if [ -z "$SSID" ] || [ -z "$UDP_HOST" ] || [ -z "$UDP_PORT" ]; then
-		log_info "Missing garage SSID or UDP target configuration, skipping."
-		return 0
-	fi
-
-	if pidof hostapd >/dev/null 2>&1; then
-		log_info "hostapd is already running on wlan0; skipping boot probe."
-		return 0
-	fi
-
-	WAIT_COUNT=0
-	while [ ! -d /sys/class/net/wlan0 ] && [ "$WAIT_COUNT" -lt 50 ]; do
-		sleep 0.2
-		WAIT_COUNT=$((WAIT_COUNT + 1))
-	done
-
-	if [ ! -d /sys/class/net/wlan0 ]; then
-		log_info "wlan0 interface did not appear in time, skipping."
-		return 0
-	fi
-
-	# Wait up to 5s for the shared CYW43455 Bluetooth controller (hci0) to finish
-	# downloading its BCM4345C0 .hcd firmware patch over UART ("build 0000" ->
-	# "build 0382") before wlan0 starts active 2.4 GHz scanning on the shared radio.
-	# Leave hci0 quiescent until S39hostapd_conf so BT does not contend during Wi-Fi scan.
-	rfkill unblock bluetooth 2>/dev/null || true
-	BT_WAIT=0
-	while [ "$BT_WAIT" -lt 25 ]; do
-		if [ -d /sys/class/bluetooth/hci0 ] && dmesg 2>/dev/null | grep -qE "BCM434.*build [0-9]*[1-9]"; then
-			break
-		fi
-		sleep 0.2
-		BT_WAIT=$((BT_WAIT + 1))
-	done
-
-	GARAGE_TOUCHED_WLAN0=1
-	trap 'trap "" EXIT INT TERM; cleanup; exit 0' EXIT INT TERM
-
-	MAIN_PID=$$
-	HARD_LIMIT=$((TIMEOUT_SEC + 8))
-	(
-		trap 'kill "$SPID" 2>/dev/null || true; exit 0' TERM INT
-		sleep "$HARD_LIMIT" &
-		SPID=$!
-		if wait "$SPID" 2>/dev/null; then
-			logger -p daemon.warning -t garage_opener "Boot probe hard watchdog (${HARD_LIMIT}s) reached; aborting to start Android Auto AP." 2>/dev/null || true
-			kill -TERM "$MAIN_PID" 2>/dev/null || true
-		fi
-	) </dev/null >/dev/null 2>&1 &
-	WATCHDOG_PID=$!
+connect_and_stage_garage() {
+	GARAGE_IFACE="$1"
+	printf '%s\n' "$GARAGE_IFACE" > "$GARAGE_IFACE_FILE"
 
 	rfkill unblock wifi 2>/dev/null || true
-	if [ -n "${AAWG_COUNTRY_CODE:-}" ]; then
+	if [ "$GARAGE_IFACE" = "wlan0" ] && [ -n "${AAWG_COUNTRY_CODE:-}" ]; then
 		iw reg set "${AAWG_COUNTRY_CODE}" 2>/dev/null || true
 	fi
-	ip link set wlan0 up 2>/dev/null || true
-	iw dev wlan0 set power_save off 2>/dev/null || true
+	ip link set "$GARAGE_IFACE" up 2>/dev/null || true
+	iw dev "$GARAGE_IFACE" set power_save off 2>/dev/null || true
 	sleep 0.1
 
 	CACHED_SSID=""
@@ -352,64 +421,59 @@ probe_garage_at_boot() {
 
 	FOUND_FREQ=""
 	if [ -n "$CACHED_FREQ" ]; then
-		log_info "Scanning garage Wi-Fi '${SSID}' on cached ${CACHED_FREQ} MHz..."
-		FOUND_FREQ=$(scan_for_garage_ssid "$CACHED_FREQ") || FOUND_FREQ=""
+		log_info "Scanning garage Wi-Fi '${SSID}' on ${GARAGE_IFACE} (cached ${CACHED_FREQ} MHz)..."
+		FOUND_FREQ=$(scan_for_garage_ssid "$GARAGE_IFACE" "$CACHED_FREQ") || FOUND_FREQ=""
 	fi
 
 	if [ -z "$FOUND_FREQ" ]; then
-		log_info "Scanning garage Wi-Fi '${SSID}' on band=${BAND}..."
-		FOUND_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || FOUND_FREQ=""
+		log_info "Scanning garage Wi-Fi '${SSID}' on ${GARAGE_IFACE} (band=${BAND})..."
+		FOUND_FREQ=$(scan_for_garage_ssid "$GARAGE_IFACE" "$SCAN_FREQS") || FOUND_FREQ=""
 	fi
 
 	if [ -z "$FOUND_FREQ" ]; then
 		sleep 0.15
-		FOUND_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || FOUND_FREQ=""
+		FOUND_FREQ=$(scan_for_garage_ssid "$GARAGE_IFACE" "$SCAN_FREQS") || FOUND_FREQ=""
 	fi
 
 	if [ -z "$FOUND_FREQ" ]; then
-		log_info "Garage Wi-Fi '${SSID}' not in range at boot; garage trigger disarmed for this drive."
-		return 0
+		log_info "Garage Wi-Fi '${SSID}' not in range on ${GARAGE_IFACE}; garage trigger disarmed for this drive."
+		return 1
 	fi
 
-	log_info "Garage Wi-Fi '${SSID}' found on ${FOUND_FREQ} MHz; associating (timeout=${TIMEOUT_SEC}s)..."
+	log_info "Garage Wi-Fi '${SSID}' found on ${GARAGE_IFACE} (${FOUND_FREQ} MHz); associating (timeout=${TIMEOUT_SEC}s)..."
 	write_wpa_conf "freq_list=${FOUND_FREQ}"
 	rm -f "$WPA_LOG"
-	CONNECTED=0
-	if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
-		log_info "Failed to launch wpa_supplicant during boot probe."
-		return 0
+	if ! wpa_supplicant -D nl80211 -i "$GARAGE_IFACE" -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1; then
+		log_info "Failed to launch wpa_supplicant on ${GARAGE_IFACE}."
+		return 1
 	fi
-	if wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
-		CONNECTED=1
-	fi
-
-	if [ "$CONNECTED" != "1" ]; then
-		log_info "Association to garage Wi-Fi '${SSID}' on ${FOUND_FREQ} MHz timed out; garage trigger disarmed for this drive."
-		return 0
+	if ! wait_for_wpa_connection "$GARAGE_IFACE" $((TIMEOUT_SEC * 10)); then
+		log_info "Association to garage Wi-Fi '${SSID}' on ${GARAGE_IFACE} (${FOUND_FREQ} MHz) timed out; garage trigger disarmed for this drive."
+		return 1
 	fi
 
 	# iw 5.19+ prints "freq: 2412.0"; strip any fractional suffix and fallback to WPA_LOG
-	GARAGE_FREQ=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/ {sub(/\..*/, "", $2); print $2; exit}')
+	GARAGE_FREQ=$(iw dev "$GARAGE_IFACE" link 2>/dev/null | awk '/freq:/ {sub(/\..*/, "", $2); print $2; exit}')
 	if [ -z "$GARAGE_FREQ" ] && [ -f "$WPA_LOG" ]; then
 		GARAGE_FREQ=$(sed -n 's/.*freq=\([0-9][0-9]*\).*/\1/p' "$WPA_LOG" 2>/dev/null | tail -n 1)
 	fi
 	case "$GARAGE_FREQ" in
-		''|*[!0-9]*) GARAGE_FREQ="" ;;
+		''|*[!0-9]*) GARAGE_FREQ="$FOUND_FREQ" ;;
 	esac
 
 	write_udhcpc_script
 	rm -f "$GARAGE_DHCP_ENV"
-	if ! udhcpc -i wlan0 -n -q -t 2 -T 1 -A 0 -p "$UDHCPC_PIDFILE" -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
-		log_info "DHCP lease failed on '${SSID}' during boot probe; garage trigger disarmed for this drive."
-		return 0
+	if ! udhcpc -i "$GARAGE_IFACE" -n -q -t 2 -T 1 -A 0 -p "$UDHCPC_PIDFILE" -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
+		log_info "DHCP lease failed on '${SSID}' (${GARAGE_IFACE}); garage trigger disarmed for this drive."
+		return 1
 	fi
 
-	# Pre-resolve Layer-2 ARP MAC of UDP_HOST via ICMP without sending UDP to port 9876
-	ping -c 1 -W 1 "$UDP_HOST" >/dev/null 2>&1 || true
-	GARAGE_TARGET_MAC=$(awk -v ip="$UDP_HOST" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == "wlan0" {print $4; exit}' /proc/net/arp 2>/dev/null)
+	# Pre-resolve Layer-2 ARP MAC of UDP_HOST on GARAGE_IFACE via ICMP without sending UDP to port 9876
+	ping -I "$GARAGE_IFACE" -c 1 -W 1 "$UDP_HOST" >/dev/null 2>&1 || true
+	GARAGE_TARGET_MAC=$(awk -v ip="$UDP_HOST" -v dev="$GARAGE_IFACE" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == dev {print $4; exit}' /proc/net/arp 2>/dev/null)
 	if [ -z "$GARAGE_TARGET_MAC" ]; then
-		ping -c 1 -W 1 "$UDP_HOST" >/dev/null 2>&1 || true
-		GARAGE_TARGET_MAC=$(awk -v ip="$UDP_HOST" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == "wlan0" {print $4; exit}' /proc/net/arp 2>/dev/null)
+		ping -I "$GARAGE_IFACE" -c 1 -W 1 "$UDP_HOST" >/dev/null 2>&1 || true
+		GARAGE_TARGET_MAC=$(awk -v ip="$UDP_HOST" -v dev="$GARAGE_IFACE" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == dev {print $4; exit}' /proc/net/arp 2>/dev/null)
 	fi
 
 	if [ -f "$GARAGE_DHCP_ENV" ]; then
@@ -421,10 +485,11 @@ probe_garage_at_boot() {
 
 	GARAGE_GW_MAC=""
 	if [ -n "${GARAGE_GW:-}" ]; then
-		GARAGE_GW_MAC=$(awk -v ip="$GARAGE_GW" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == "wlan0" {print $4; exit}' /proc/net/arp 2>/dev/null)
+		GARAGE_GW_MAC=$(awk -v ip="$GARAGE_GW" -v dev="$GARAGE_IFACE" '$1 == ip && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 == dev {print $4; exit}' /proc/net/arp 2>/dev/null)
 	fi
 
 	{
+		printf 'GARAGE_IFACE="%s"\n' "$GARAGE_IFACE"
 		printf 'GARAGE_FREQ="%s"\n' "$GARAGE_FREQ"
 		printf 'GARAGE_TARGET_IP="%s"\n' "$UDP_HOST"
 		printf 'GARAGE_TARGET_MAC="%s"\n' "$GARAGE_TARGET_MAC"
@@ -437,41 +502,81 @@ probe_garage_at_boot() {
 	fi
 
 	touch "$GARAGE_IN_RANGE_FLAG"
-	touch "$GARAGE_HOLD_FLAG"
-	log_info "Garage Wi-Fi '${SSID}' detected at boot (freq=${GARAGE_FREQ:-auto} MHz, ip=${GARAGE_IP:-dhcp}); holding Android Auto radios until Car START."
 	return 0
 }
 
-release_hold() {
-	if ! mkdir "$GARAGE_LOCK_DIR" 2>/dev/null; then
-		log_info "Garage fire already in progress; skipping release."
-		return 0
+run_usb_garage_worker() {
+	USB_IF="$1"
+	GARAGE_IFACE="$USB_IF"
+	GARAGE_TOUCHED_IFACE=1
+	trap 'trap "" EXIT INT TERM; rm -f "$GARAGE_PROBING_USB_FLAG"; cleanup; exit 0' EXIT INT TERM
+
+	WORKER_PID=$$
+	HARD_LIMIT=$((TIMEOUT_SEC + 10))
+	(
+		trap 'kill "$SPID" 2>/dev/null || true; exit 0' TERM INT
+		sleep "$HARD_LIMIT" &
+		SPID=$!
+		if wait "$SPID" 2>/dev/null; then
+			logger -p daemon.warning -t garage_opener "USB Wi-Fi probe watchdog (${HARD_LIMIT}s) reached on ${USB_IF}; disarming garage trigger." 2>/dev/null || true
+			kill -TERM "$WORKER_PID" 2>/dev/null || true
+		fi
+	) </dev/null >/dev/null 2>&1 &
+	WATCHDOG_PID=$!
+
+	STAGED=0
+	if connect_and_stage_garage "$USB_IF"; then
+		STAGED=1
 	fi
-	touch /var/run/garage_disarmed
-	rm -f "$GARAGE_IN_RANGE_FLAG"
-	if [ -f "$GARAGE_HOLD_FLAG" ]; then
-		GARAGE_TOUCHED_WLAN0=1
+	stop_watchdog
+
+	if [ "$STAGED" != "1" ]; then
+		trap '' EXIT INT TERM
+		touch /var/run/garage_disarmed
+		rm -f "$GARAGE_PROBING_USB_FLAG"
 		cleanup
-		rm -f "$GARAGE_HOLD_FLAG"
-		log_info "Garage hold released without opening; garage trigger disarmed for this drive."
+		exit 0
+	fi
+
+	# Connection is staged on dedicated USB Wi-Fi; clear cleanup trap before
+	# entering the hold-timeout wait so SIGTERM from "fire" never tears down USB_IF.
+	GARAGE_TOUCHED_IFACE=0
+	trap 'rm -f "$GARAGE_WATCHER_PIDFILE"; exit 0' INT TERM
+	trap '' EXIT
+	rm -f "$GARAGE_PROBING_USB_FLAG"
+
+	log_info "Garage Wi-Fi '${SSID}' armed on dedicated ${USB_IF} (freq=${GARAGE_FREQ:-auto} MHz, ip=${GARAGE_IP:-dhcp}); waiting up to ${HOLD_TIMEOUT_SEC}s for Car START while Android Auto runs on wlan0."
+
+	printf '%s\n' "$$" > "$GARAGE_WATCHER_PIDFILE"
+	ELAPSED=0
+	while [ -f "$GARAGE_IN_RANGE_FLAG" ] && \
+	      [ ! -f "$GARAGE_OPENED_ONCE_FLAG" ] && \
+	      [ ! -f /var/run/garage_disarmed ] && \
+	      [ "$ELAPSED" -lt "$HOLD_TIMEOUT_SEC" ]; do
+		if [ "$ELAPSED" -ge 10 ] && ! pidof gte_telemetryd >/dev/null 2>&1; then
+			log_info "gte_telemetryd is not running; releasing ${USB_IF} garage link."
+			break
+		fi
+		sleep 1
+		ELAPSED=$((ELAPSED + 1))
+	done
+	rm -f "$GARAGE_WATCHER_PIDFILE"
+
+	if [ -f "$GARAGE_IN_RANGE_FLAG" ] && [ ! -f "$GARAGE_OPENED_ONCE_FLAG" ]; then
+		log_info "No Car START after ${ELAPSED}s; releasing dedicated ${USB_IF} garage link."
+		release_hold
 	fi
 }
 
-fire_garage_at_runtime() {
-	if [ -f "$GARAGE_OPENED_ONCE_FLAG" ] || [ -f "/var/run/garage_disarmed" ] || ! mkdir "$GARAGE_LOCK_DIR" 2>/dev/null; then
-		log_info "Garage opener already fired, disarmed, or locked; skipping."
-		return 0
-	fi
-	touch "$GARAGE_OPENED_ONCE_FLAG"
-	rm -f "$GARAGE_IN_RANGE_FLAG"
-
-	if [ ! -f "$GARAGE_HOLD_FLAG" ]; then
-		log_info "Garage hold is not active; skipping door trigger (hold expired or not in garage)."
-		return 0
-	fi
+probe_garage_at_boot() {
+	stop_watcher
+	rm -f "$GARAGE_IN_RANGE_FLAG" "$GARAGE_OPENED_ONCE_FLAG" "$GARAGE_ENV_FILE" \
+	      "$GARAGE_DHCP_ENV" "$GARAGE_HOLD_FLAG" "$GARAGE_PROBING_USB_FLAG" \
+	      "$GARAGE_IFACE_FILE" /var/run/garage_disarmed
+	rm -rf "$GARAGE_LOCK_DIR" 2>/dev/null || true
 
 	if [ "${AAWG_ENABLE_GARAGE_OPEN:-0}" != "1" ]; then
-		log_info "Disabled (AAWG_ENABLE_GARAGE_OPEN != 1), skipping fire."
+		log_info "Disabled (AAWG_ENABLE_GARAGE_OPEN != 1), skipping boot probe."
 		return 0
 	fi
 
@@ -482,24 +587,162 @@ fire_garage_at_runtime() {
 		return 0
 	fi
 
-	GARAGE_TOUCHED_WLAN0=1
-	touch /var/run/garage_firing 2>/dev/null || true
-	trap 'trap "" EXIT INT TERM; cleanup; rm -f "$GARAGE_HOLD_FLAG" /var/run/garage_firing 2>/dev/null || true; exit 0' EXIT INT TERM
+	WAIT_COUNT=0
+	while [ ! -d /sys/class/net/wlan0 ] && [ "$WAIT_COUNT" -lt 50 ]; do
+		sleep 0.2
+		WAIT_COUNT=$((WAIT_COUNT + 1))
+	done
+
+	# Dual-Wi-Fi fast path: if an external USB Wi-Fi adapter (e.g. Cudy WU650 on wlan1)
+	# is plugged in, run the entire garage probe & hold on wlan1 in the background so
+	# wlan0 brings up the 5 GHz Android Auto AP immediately with 0s boot delay!
+	USB_WIFI_IF=""
+	if USB_WIFI_IF=$(detect_usb_wifi_iface) && [ -n "$USB_WIFI_IF" ] && [ "$USB_WIFI_IF" != "wlan0" ]; then
+		printf '%s\n' "$USB_WIFI_IF" > "$GARAGE_IFACE_FILE"
+		touch "$GARAGE_PROBING_USB_FLAG"
+		log_info "Dedicated USB Wi-Fi '${USB_WIFI_IF}' detected; probing '${SSID}' in background (0s delay for wlan0 Android Auto AP)."
+		( run_usb_garage_worker "$USB_WIFI_IF" ) </dev/null >/dev/null 2>&1 &
+		return 0
+	fi
+
+	# Single-Wi-Fi fallback on onboard wlan0
+	if [ "${AAWG_GARAGE_HOLD_UNTIL_START:-1}" = "0" ]; then
+		log_info "AAWG_GARAGE_HOLD_UNTIL_START=0 and no dedicated USB Wi-Fi found; starting Android Auto AP directly without hold."
+		return 0
+	fi
+
+	if [ ! -d /sys/class/net/wlan0 ]; then
+		log_info "wlan0 interface did not appear in time, skipping."
+		return 0
+	fi
+
+	if pidof hostapd >/dev/null 2>&1; then
+		log_info "hostapd is already running on wlan0; skipping boot probe."
+		return 0
+	fi
+
+	# Wait up to 5s for the shared CYW43455 Bluetooth controller (hci0) to finish
+	# downloading its BCM4345C0 .hcd firmware patch over UART ("build 0000" ->
+	# "build 0382") before wlan0 starts active 2.4 GHz scanning on the shared radio.
+	rfkill unblock bluetooth 2>/dev/null || true
+	BT_WAIT=0
+	while [ "$BT_WAIT" -lt 25 ]; do
+		if [ -d /sys/class/bluetooth/hci0 ] && dmesg 2>/dev/null | grep -qE "BCM434.*build [0-9]*[1-9]"; then
+			break
+		fi
+		sleep 0.2
+		BT_WAIT=$((BT_WAIT + 1))
+	done
+
+	GARAGE_IFACE="wlan0"
+	GARAGE_TOUCHED_IFACE=1
+	trap 'trap "" EXIT INT TERM; cleanup; exit 0' EXIT INT TERM
+
+	MAIN_PID=$$
+	HARD_LIMIT=$((TIMEOUT_SEC + 8))
+	(
+		trap 'kill "$SPID" 2>/dev/null || true; exit 0' TERM INT
+		sleep "$HARD_LIMIT" &
+		SPID=$!
+		if wait "$SPID" 2>/dev/null; then
+			logger -p daemon.warning -t garage_opener "Boot probe hard watchdog (${HARD_LIMIT}s) reached; aborting to start Android Auto AP." 2>/dev/null || true
+			kill -TERM "$MAIN_PID" 2>/dev/null || true
+		fi
+	) </dev/null >/dev/null 2>&1 &
+	WATCHDOG_PID=$!
+
+	if ! connect_and_stage_garage "wlan0"; then
+		touch /var/run/garage_disarmed
+		return 0
+	fi
+
+	touch "$GARAGE_HOLD_FLAG"
+	log_info "Garage Wi-Fi '${SSID}' detected at boot on wlan0 (freq=${GARAGE_FREQ:-auto} MHz, ip=${GARAGE_IP:-dhcp}); holding Android Auto radios until Car START."
+	return 0
+}
+
+release_hold() {
+	if ! mkdir "$GARAGE_LOCK_DIR" 2>/dev/null; then
+		log_info "Garage fire already in progress; skipping release."
+		return 0
+	fi
+	stop_watcher
+	read_active_iface
+	touch /var/run/garage_disarmed
+	rm -f "$GARAGE_PROBING_USB_FLAG"
+	if [ -f "$GARAGE_HOLD_FLAG" ] || [ -f "$GARAGE_IN_RANGE_FLAG" ]; then
+		rm -f "$GARAGE_IN_RANGE_FLAG" "$GARAGE_HOLD_FLAG"
+		cleanup_iface "$GARAGE_IFACE"
+		log_info "Garage link on ${GARAGE_IFACE} released without opening; garage trigger disarmed for this drive."
+	fi
+}
+
+fire_garage_at_runtime() {
+	load_garage_config
+
+	# If Car START happens within the first seconds while dedicated USB Wi-Fi is still
+	# finishing association/DHCP in the background, wait for it to finish staging.
+	P_WAIT=0
+	P_MAX=$(( (TIMEOUT_SEC + 5) * 10 ))
+	while [ -f "$GARAGE_PROBING_USB_FLAG" ] && [ "$P_WAIT" -lt "$P_MAX" ]; do
+		sleep 0.1
+		P_WAIT=$((P_WAIT + 1))
+	done
+
+	if [ -f "$GARAGE_OPENED_ONCE_FLAG" ] || [ -f "/var/run/garage_disarmed" ] || ! mkdir "$GARAGE_LOCK_DIR" 2>/dev/null; then
+		log_info "Garage opener already fired, disarmed, or locked; skipping."
+		return 0
+	fi
+
+	WAS_ARMED=0
+	if [ -f "$GARAGE_HOLD_FLAG" ] || [ -f "$GARAGE_IN_RANGE_FLAG" ]; then
+		WAS_ARMED=1
+	fi
+
+	touch "$GARAGE_OPENED_ONCE_FLAG"
+	rm -f "$GARAGE_IN_RANGE_FLAG"
+	stop_watcher
+	read_active_iface
+
+	if [ "$WAS_ARMED" != "1" ]; then
+		log_info "Garage link is not armed; skipping door trigger (expired or not in garage)."
+		return 0
+	fi
+
+	if [ "${AAWG_ENABLE_GARAGE_OPEN:-0}" != "1" ]; then
+		log_info "Disabled (AAWG_ENABLE_GARAGE_OPEN != 1), skipping fire."
+		return 0
+	fi
+
+	if [ -z "$SSID" ] || [ -z "$UDP_HOST" ] || [ -z "$UDP_PORT" ]; then
+		log_info "Missing garage SSID or UDP target configuration, skipping."
+		return 0
+	fi
 
 	if [ -f "$GARAGE_ENV_FILE" ]; then
 		. "$GARAGE_ENV_FILE"
 	fi
+	[ -z "${GARAGE_IFACE:-}" ] && read_active_iface
 
-	# Fast path: the boot probe left wlan0 associated with the garage AP
-	if ! wait_for_wpa_connection 20; then
-		log_info "Held garage link dropped; re-associating with '${SSID}'..."
-		kill_wpa_and_wait
+	GARAGE_TOUCHED_IFACE=1
+	# Pause Bluetooth only when sharing the onboard CYW43455 wlan0 radio;
+	# dedicated USB Wi-Fi (wlan1) transmits independently with zero BT contention.
+	if [ "$GARAGE_IFACE" = "wlan0" ]; then
+		touch /var/run/garage_firing 2>/dev/null || true
+	fi
+	trap 'trap "" EXIT INT TERM; cleanup; rm -f "$GARAGE_HOLD_FLAG" /var/run/garage_firing 2>/dev/null || true; exit 0' EXIT INT TERM
+
+	if ! wait_for_wpa_connection "$GARAGE_IFACE" 20; then
+		log_info "Held garage link on ${GARAGE_IFACE} dropped; re-associating with '${SSID}'..."
+		kill_wpa_and_wait "$GARAGE_IFACE"
+		ip link set "$GARAGE_IFACE" up 2>/dev/null || true
+		iw dev "$GARAGE_IFACE" set power_save off 2>/dev/null || true
 		REASSOC_FREQ=""
 		if [ -n "${GARAGE_FREQ:-}" ]; then
-			REASSOC_FREQ=$(scan_for_garage_ssid "$GARAGE_FREQ") || REASSOC_FREQ=""
+			REASSOC_FREQ=$(scan_for_garage_ssid "$GARAGE_IFACE" "$GARAGE_FREQ") || REASSOC_FREQ=""
 		fi
 		if [ -z "$REASSOC_FREQ" ]; then
-			REASSOC_FREQ=$(scan_for_garage_ssid "$SCAN_FREQS") || REASSOC_FREQ=""
+			REASSOC_FREQ=$(scan_for_garage_ssid "$GARAGE_IFACE" "$SCAN_FREQS") || REASSOC_FREQ=""
 		fi
 		rm -f "$WPA_LOG"
 		if [ -n "$REASSOC_FREQ" ]; then
@@ -507,28 +750,28 @@ fire_garage_at_runtime() {
 		else
 			write_wpa_conf "$FULL_FREQ_LIST"
 		fi
-		if ! wpa_supplicant -D nl80211 -i wlan0 -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 || \
-		   ! wait_for_wpa_connection $((TIMEOUT_SEC * 10)); then
-			log_info "Failed to re-associate with '${SSID}'; releasing Android Auto radios without opening."
+		if ! wpa_supplicant -D nl80211 -i "$GARAGE_IFACE" -c "$WPA_CONF" -P "$WPA_PIDFILE" -f "$WPA_LOG" -B >/dev/null 2>&1 || \
+		   ! wait_for_wpa_connection "$GARAGE_IFACE" $((TIMEOUT_SEC * 10)); then
+			log_info "Failed to re-associate with '${SSID}' on ${GARAGE_IFACE}; aborting door trigger."
 			return 0
 		fi
 	fi
 
-	if ! ip -4 addr show dev wlan0 2>/dev/null | grep -q "inet "; then
+	if ! ip -4 addr show dev "$GARAGE_IFACE" 2>/dev/null | grep -q "inet "; then
 		write_udhcpc_script
-		if ! udhcpc -i wlan0 -n -q -t 2 -T 1 -A 0 -p "$UDHCPC_PIDFILE" -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
-			log_info "Failed to configure IP on '${SSID}'; releasing Android Auto radios without opening."
+		if ! udhcpc -i "$GARAGE_IFACE" -n -q -t 2 -T 1 -A 0 -p "$UDHCPC_PIDFILE" -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
+			log_info "Failed to configure IP on '${SSID}' (${GARAGE_IFACE}); aborting door trigger."
 			return 0
 		fi
 	fi
 	if [ -n "${GARAGE_TARGET_IP:-}" ] && [ -n "${GARAGE_TARGET_MAC:-}" ]; then
-		ip neigh replace "$GARAGE_TARGET_IP" lladdr "$GARAGE_TARGET_MAC" nud reachable dev wlan0 2>/dev/null || true
+		ip neigh replace "$GARAGE_TARGET_IP" lladdr "$GARAGE_TARGET_MAC" nud reachable dev "$GARAGE_IFACE" 2>/dev/null || true
 	fi
 
-	if /usr/bin/garage_udp_send "$UDP_HOST" "$UDP_PORT" "$UDP_PAYLOAD"; then
-		log_info "Garage UDP trigger sent to ${UDP_HOST}:${UDP_PORT} over held link; releasing Android Auto radios."
+	if /usr/bin/garage_udp_send "$UDP_HOST" "$UDP_PORT" "$UDP_PAYLOAD" "$GARAGE_IFACE"; then
+		log_info "Garage UDP trigger sent to ${UDP_HOST}:${UDP_PORT} via ${GARAGE_IFACE}."
 	else
-		log_info "Garage UDP send failed to ${UDP_HOST}:${UDP_PORT}; releasing Android Auto radios."
+		log_info "Garage UDP send failed to ${UDP_HOST}:${UDP_PORT} via ${GARAGE_IFACE}."
 	fi
 	return 0
 }
@@ -538,9 +781,9 @@ case "$1" in
 		probe_garage_at_boot
 		stop_watchdog
 		trap '' EXIT INT TERM
-		if [ -f "$GARAGE_HOLD_FLAG" ]; then
-			# Keep wpa_supplicant + lease alive; S43garage_gate owns the hold
-			GARAGE_TOUCHED_WLAN0=0
+		if [ -f "$GARAGE_HOLD_FLAG" ] || [ -f "$GARAGE_PROBING_USB_FLAG" ] || [ -f "$GARAGE_IN_RANGE_FLAG" ]; then
+			# Keep staged link alive (either S43garage_gate on wlan0 or background worker on wlan1)
+			GARAGE_TOUCHED_IFACE=0
 		else
 			cleanup
 		fi
@@ -556,8 +799,11 @@ case "$1" in
 		release_hold
 		;;
 	stop)
-		if [ -f "$WPA_PIDFILE" ]; then
-			GARAGE_TOUCHED_WLAN0=1
+		stop_watcher
+		read_active_iface
+		if [ -f "$WPA_PIDFILE" ] || [ -f "$GARAGE_IN_RANGE_FLAG" ] || [ -f "$GARAGE_HOLD_FLAG" ]; then
+			rm -f "$GARAGE_IN_RANGE_FLAG" "$GARAGE_HOLD_FLAG" "$GARAGE_PROBING_USB_FLAG"
+			GARAGE_TOUCHED_IFACE=1
 			trap '' EXIT INT TERM
 			cleanup
 		fi

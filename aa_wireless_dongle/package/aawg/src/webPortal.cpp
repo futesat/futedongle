@@ -423,6 +423,11 @@ std::string buildStatusJson() {
     bool garageHoldActive = (access("/var/run/garage_hold", F_OK) == 0);
     bool garageOpenedOnce = (access("/var/run/garage_opened_once", F_OK) == 0);
     bool garageDisarmed = (access("/var/run/garage_disarmed", F_OK) == 0);
+    bool garageProbingUsb = (access("/var/run/garage_probing_usb", F_OK) == 0);
+    std::string garageIface = readFirstLine("/var/run/garage_iface");
+    if (garageIface.empty()) {
+        garageIface = "wlan0";
+    }
     int undervoltageCount = countUndervoltageEvents();
 
     auto cfg = readConfigMap();
@@ -507,6 +512,8 @@ std::string buildStatusJson() {
     out << "\"bt_pairable\":" << (btPairable ? "true" : "false") << ",";
     out << "\"bt_paired_count\":" << pairedPhones.size() << ",";
     out << "\"bt_paired_devices\":" << pairedJson.str() << ",";
+    out << "\"garage_iface\":\"" << jsonEscape(garageIface) << "\",";
+    out << "\"garage_probing\":" << (garageProbingUsb ? "true" : "false") << ",";
     out << "\"garage_in_range\":" << (garageInRange ? "true" : "false") << ",";
     out << "\"garage_hold_active\":" << (garageHoldActive ? "true" : "false") << ",";
     out << "\"garage_opened_once\":" << (garageOpenedOnce ? "true" : "false") << ",";

@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fstream>
+#include <net/if.h>
 #include <netdb.h>
 #include <sstream>
 #include <stdio.h>
@@ -15,9 +16,10 @@
 
 namespace {
 
-// Returns true once wlan0 has at least one completed ARP entry (Flags != 0x0)
+// Returns true once `iface` has at least one completed ARP entry (Flags != 0x0)
 // and zero incomplete (0x0) ARP entries pending resolution.
-bool isArpResolvedOnWlan0(const std::string &targetIp) {
+bool isArpResolvedOnIface(const std::string &targetIp,
+                          const std::string &iface) {
   std::ifstream arpFile("/proc/net/arp");
   if (!arpFile.is_open()) {
     return true;
@@ -28,8 +30,8 @@ bool isArpResolvedOnWlan0(const std::string &targetIp) {
     return true;
   }
 
-  bool anyCompleteOnWlan0 = false;
-  bool anyPendingOnWlan0 = false;
+  bool anyCompleteOnIface = false;
+  bool anyPendingOnIface = false;
   bool targetComplete = false;
 
   while (std::getline(arpFile, line)) {
@@ -38,13 +40,13 @@ bool isArpResolvedOnWlan0(const std::string &targetIp) {
     if (!(iss >> ip >> hwType >> flags >> hwAddr >> mask >> device)) {
       continue;
     }
-    if (device != "wlan0") {
+    if (device != iface) {
       continue;
     }
     if (flags == "0x0" || hwAddr == "00:00:00:00:00:00") {
-      anyPendingOnWlan0 = true;
+      anyPendingOnIface = true;
     } else {
-      anyCompleteOnWlan0 = true;
+      anyCompleteOnIface = true;
       if (ip == targetIp) {
         targetComplete = true;
       }
@@ -54,10 +56,10 @@ bool isArpResolvedOnWlan0(const std::string &targetIp) {
   if (targetComplete) {
     return true;
   }
-  if (anyPendingOnWlan0) {
+  if (anyPendingOnIface) {
     return false;
   }
-  return anyCompleteOnWlan0;
+  return anyCompleteOnIface;
 }
 
 } // namespace
@@ -65,14 +67,20 @@ bool isArpResolvedOnWlan0(const std::string &targetIp) {
 int main(int argc, char *argv[]) {
   openlog("garage_udp_send", LOG_PID, LOG_DAEMON);
 
-  if (argc != 4) {
-    fprintf(stderr, "Usage: %s <host> <port> <payload>\n", argv[0]);
+  if (argc != 4 && argc != 5) {
+    fprintf(stderr, "Usage: %s <host> <port> <payload> [iface]\n", argv[0]);
     return 1;
   }
 
   const char *host = argv[1];
   const char *portStr = argv[2];
   const char *payload = argv[3];
+  const char *ifaceArg =
+      (argc >= 5 && argv[4][0] != '\0') ? argv[4] : getenv("GARAGE_IFACE");
+  std::string iface = (ifaceArg && ifaceArg[0] != '\0') ? ifaceArg : "wlan0";
+  if (iface.size() >= IFNAMSIZ) {
+    iface.resize(IFNAMSIZ - 1);
+  }
   const size_t payloadLen = strlen(payload);
 
   char *endPtr = nullptr;
@@ -119,7 +127,8 @@ int main(int argc, char *argv[]) {
   (void)setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcastEnable,
                    sizeof(broadcastEnable));
 #ifdef SO_BINDTODEVICE
-  (void)setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, "wlan0", 5);
+  (void)setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, iface.c_str(),
+                   static_cast<socklen_t>(iface.size() + 1));
 #endif
   int tosVoice = 0xB8; // DSCP EF -> 802.11e WMM AC_VO (Voice priority)
   (void)setsockopt(sock, IPPROTO_IP, IP_TOS, &tosVoice, sizeof(tosVoice));
@@ -149,10 +158,10 @@ int main(int argc, char *argv[]) {
     return 5;
   }
 
-  // Wait up to 800ms for Layer-2 ARP resolution on wlan0 so the kernel
-  // neighbor queue flushes the datagram before wlan0 is torn down.
+  // Wait up to 800ms for Layer-2 ARP resolution on `iface` so the kernel
+  // neighbor queue flushes the datagram before the interface is torn down.
   for (int i = 0; i < 40; ++i) {
-    if (isArpResolvedOnWlan0(resolvedIp)) {
+    if (isArpResolvedOnIface(resolvedIp, iface)) {
       break;
     }
     usleep(20000);
@@ -167,11 +176,11 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  // Allow 120ms for brcmfmac SDIO TX queue and 802.11 ACK completion.
+  // Allow 120ms for TX queue and 802.11 ACK completion.
   usleep(120000);
 
-  syslog(LOG_INFO, "Sent %zu UDP bytes (4x burst) to %s:%ld", payloadLen,
-         resolvedIp, portNum);
+  syslog(LOG_INFO, "Sent %zu UDP bytes (4x burst) to %s:%ld via %s", payloadLen,
+         resolvedIp, portNum, iface.c_str());
   close(sock);
   closelog();
   return 0;

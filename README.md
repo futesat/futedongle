@@ -78,9 +78,12 @@ On Volkswagen MQB vehicles (such as the Passat B8 GTE), unlocking the car with t
 FuteDongle solves this by waiting for the **Car `START` button** and keeping every Android Auto radio off until the door has been triggered:
 
 ### 1. Boot Probe (`S38garage_opener start`)
-- Associates `wlan0` to `AAWG_GARAGE_WIFI_SSID` (hidden 2.4 GHz networks supported via `scan_ssid=1`), acquires a DHCP lease and caches the frequency, IP, gateway and target ARP entries in `/var/run/garage_env`.
-- **Not in range**: tears down client mode and the boot continues normally (5 GHz AP, Bluetooth, `aawgd`).
-- **In range**: keeps `wpa_supplicant` and the lease alive and creates `/var/run/garage_hold`.
+- **Dual-Wi-Fi Fast Path (Dedicated USB Wi-Fi on `wlan1`, e.g. Cudy WU650 `RTL8811CU`):**
+  `S00modules` loads onboard `brcmfmac` first (locking `wlan0` to the 5 GHz Android Auto AP), switches any ZeroCD USB adapter (`0bda:1a2b`), and loads the USB Wi-Fi driver (`rtw88_8821cu` / `mt7601u` / `rt2800usb`) as `wlan1`. `S38garage_opener` probes and holds the garage Wi-Fi asynchronously on `wlan1` **without** setting `/var/run/garage_hold`, so `wlan0` brings up the 5 GHz Android Auto AP and Bluetooth immediately (`0s` boot delay both in the garage and away from home).
+- **Single-Wi-Fi Fallback (`wlan0` only, when no USB Wi-Fi stick is plugged in):**
+  Associates `wlan0` to `AAWG_GARAGE_WIFI_SSID` (hidden 2.4 GHz networks supported via `scan_ssid=1`), acquires a DHCP lease and caches the frequency, IP, gateway and target ARP entries in `/var/run/garage_env`.
+  - **Not in range**: tears down client mode and the boot continues normally (5 GHz AP, Bluetooth, `aawgd`).
+  - **In range**: keeps `wpa_supplicant` and the lease alive and creates `/var/run/garage_hold`.
 
 ### 2. Hold Gate (`S43garage_gate`)
 While `/var/run/garage_hold` exists, `S40network` skips `hostapd` and `S43garage_gate` blocks the rest of the boot: no Android Auto AP, no phone Bluetooth agent, no `aawgd`. Only `bluetoothd` and `gte_telemetryd` run, so the Vgate BLE link can detect the car start. The hold ends when:

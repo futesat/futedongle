@@ -54,6 +54,7 @@ static constexpr const char* GARAGE_IN_RANGE_FLAG = "/var/run/garage_in_range";
 static constexpr const char* GARAGE_OPENED_FLAG = "/var/run/garage_opened_once";
 static constexpr const char* GARAGE_FIRING_FLAG = "/var/run/garage_firing";
 static constexpr const char* GARAGE_HOLD_FLAG = "/var/run/garage_hold";
+static constexpr const char* GARAGE_PROBING_USB_FLAG = "/var/run/garage_probing_usb";
 static constexpr const char* GARAGE_INIT_SCRIPT = "/etc/init.d/S38garage_opener";
 
 std::atomic<bool> g_shouldExit{false};
@@ -442,9 +443,12 @@ bool isGarageOpenEnabled() {
 }
 
 bool shouldFireGarageOnObdStart() {
-    return (access(GARAGE_HOLD_FLAG, F_OK) == 0) &&
-           (access(GARAGE_OPENED_FLAG, F_OK) != 0) &&
-           (access("/var/run/garage_disarmed", F_OK) != 0);
+    if (access(GARAGE_OPENED_FLAG, F_OK) == 0 || access("/var/run/garage_disarmed", F_OK) == 0) {
+        return false;
+    }
+    return (access(GARAGE_HOLD_FLAG, F_OK) == 0) ||
+           (access(GARAGE_IN_RANGE_FLAG, F_OK) == 0) ||
+           (access(GARAGE_PROBING_USB_FLAG, F_OK) == 0);
 }
 
 void fireGarageOpenerProcess() {
@@ -997,8 +1001,8 @@ int main() {
         return 0;
     }
 
-    if (!telemetryEnabled && access(GARAGE_HOLD_FLAG, F_OK) != 0) {
-        Logger::instance()->info("OBD Telemetry: Live telemetry disabled (AAWG_ENABLE_OBD_TELEMETRY=0) and not waiting in garage_hold; exiting immediately.\n");
+    if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
+        Logger::instance()->info("OBD Telemetry: Live telemetry disabled (AAWG_ENABLE_OBD_TELEMETRY=0) and garage trigger not armed; exiting immediately.\n");
         return 0;
     }
 
@@ -1019,12 +1023,15 @@ int main() {
     auto getManagedObjects = rootObj->create_method<DBus::ManagedObjects(void)>(
         INTERFACE_OBJECT_MANAGER, "GetManagedObjects");
 
-    // While S43garage_gate holds the boot, aawgd is not running yet: start immediately
-    // so Car START is detected with zero delay.
-    // Outside the garage, yield hci0 for up to 15s (or until Android Auto TCP :5288 is
-    // established, whichever comes first) so BLE discovery never contends with phone paging.
+    // While S43garage_gate holds the boot (wlan0 mode), aawgd is not running yet: start immediately.
+    // In dual-Wi-Fi mode (wlan1 armed in garage), give aawgd a 3s head-start to accept the phone
+    // and then connect to Vgate BLE right away so Car START opens the door immediately.
+    // Outside the garage, yield hci0 for up to 15s (or until Android Auto TCP :5288 is established).
     for (int i = 0; i < 30 && !g_shouldExit.load(); ++i) {
         if (isTcpPortEstablished(5288) || access(GARAGE_HOLD_FLAG, F_OK) == 0) {
+            break;
+        }
+        if (i >= 6 && access(GARAGE_IN_RANGE_FLAG, F_OK) == 0) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1034,8 +1041,8 @@ int main() {
     int asleepScanCount = 0;
 
     while (!g_shouldExit.load()) {
-        if (!telemetryEnabled && access(GARAGE_HOLD_FLAG, F_OK) != 0) {
-            Logger::instance()->info("OBD Telemetry: Live telemetry disabled and garage_hold is no longer active; exiting daemon.\n");
+        if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
+            Logger::instance()->info("OBD Telemetry: Live telemetry disabled and garage trigger is no longer active; exiting daemon.\n");
             break;
         }
 
@@ -1319,6 +1326,14 @@ int main() {
                     g_shouldExit.store(true);
                     break;
                 }
+            } else if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
+                Logger::instance()->info(
+                    "OBD Telemetry: Garage trigger disarmed and live telemetry is disabled (AAWG_ENABLE_OBD_TELEMETRY=0); disconnecting BLE and exiting daemon.\n");
+                elm.sendCommand("ATLP", 400);
+                elm.closeSession();
+                try { (*devDisconnect)(); } catch (...) {}
+                g_shouldExit.store(true);
+                break;
             }
 
             if (state.ignitionOn) {
