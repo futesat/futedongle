@@ -17,7 +17,7 @@ iface wlan0 inet static
   pre-up [ ! -f /var/run/garage_hold ]
   pre-up rfkill unblock wifi 2>/dev/null || true
   pre-up sleep 0.3
-  pre-up hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd || { sed -i '/^ht_capab=/d;/^vht_oper_/d' /var/run/hostapd.conf && hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd; }
+  pre-up hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd || { sed -i '/^noscan=/d;/^ht_capab=/d;/^vht_oper_/d' /var/run/hostapd.conf && hostapd -B /var/run/hostapd.conf -t -f /var/log/hostapd; }
   #post-up dnsmasq
   #pre-down killall -q dnsmasq
   post-down killall -q hostapd
