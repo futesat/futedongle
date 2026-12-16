@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <stdio.h>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -29,12 +31,15 @@ BluezProfile::BluezProfile(DBus::Path path): DBus::Object(path) {
 #pragma region AAWirelessLauncher
 class AAWirelessLauncher {
 public:
-    AAWirelessLauncher(int fd): m_fd(fd) {};
+    AAWirelessLauncher(int fd, uint64_t handoffToken)
+        : m_fd(fd), m_handoffToken(handoffToken) {};
 
     void launch() {
-        // Make fd blocking with a 5-second timeout so DBus dispatcher thread never hangs
+        // Make fd blocking with a 5-second timeout
         int fd_flags = fcntl(m_fd, F_GETFL);
-        fcntl(m_fd, F_SETFL, fd_flags & ~O_NONBLOCK);
+        if (fd_flags >= 0) {
+            fcntl(m_fd, F_SETFL, fd_flags & ~O_NONBLOCK);
+        }
 
         struct timeval tv = {
             .tv_sec = 5,
@@ -51,18 +56,18 @@ public:
         wifiStartRequest.set_port(wifiInfo.port);
 
         if (!SendMessage(MessageId::WifiStartRequest, &wifiStartRequest)) {
-            BluetoothHandler::instance().clearHandoffInProgress();
+            BluetoothHandler::instance().clearHandoffInProgress(m_handoffToken);
             return;
         }
 
         MessageId messageId = ReadMessage();
 
         // If the phone is already associated with the AP or transitioning Wi-Fi state,
-        // it may send WifiStartResponse first and follow with WifiInfoRequest up to ~2.5s later.
+        // it may send WifiStartResponse first and follow with WifiInfoRequest up to ~4-5s later.
         if (messageId == MessageId::WifiStartResponse) {
-            BluetoothHandler::instance().notifyHandoffStarted();
+            m_handoffToken = BluetoothHandler::instance().notifyHandoffStarted();
             struct timeval waitInfoTv = {
-                .tv_sec = 3,
+                .tv_sec = 5,
                 .tv_usec = 0,
             };
             setsockopt(m_fd, SOL_SOCKET, SO_RCVTIMEO, &waitInfoTv, sizeof(waitInfoTv));
@@ -75,7 +80,7 @@ public:
 
         if (messageId != MessageId::WifiInfoRequest) {
             Logger::instance()->info("Expected WifiInfoRequest, got %s (%d). Abort.\n", MessageName(messageId).c_str(), messageId);
-            BluetoothHandler::instance().clearHandoffInProgress();
+            BluetoothHandler::instance().clearHandoffInProgress(m_handoffToken);
             return;
         }
 
@@ -88,11 +93,11 @@ public:
         wifiInfoResponse.set_access_point_type(wifiInfo.accessPointType);
 
         if (!SendMessage(MessageId::WifiInfoResponse, &wifiInfoResponse)) {
-            BluetoothHandler::instance().clearHandoffInProgress();
+            BluetoothHandler::instance().clearHandoffInProgress(m_handoffToken);
             return;
         }
 
-        BluetoothHandler::instance().notifyHandoffStarted();
+        m_handoffToken = BluetoothHandler::instance().notifyHandoffStarted();
 
         struct timeval postInfoTv = {
             .tv_sec = 1,
@@ -116,6 +121,9 @@ private:
         size_t remaining = nbyte;
         while (remaining > 0) {
             ssize_t len = read(m_fd, ptr, remaining);
+            if (len < 0 && errno == EINTR) {
+                continue;
+            }
             if (len <= 0) {
                 return len;
             }
@@ -130,6 +138,9 @@ private:
         size_t remaining = nbyte;
         while (remaining > 0) {
             ssize_t len = write(m_fd, ptr, remaining);
+            if (len < 0 && errno == EINTR) {
+                continue;
+            }
             if (len <= 0) {
                 return len;
             }
@@ -174,18 +185,18 @@ private:
         uint16_t messageSize = (uint16_t)message->ByteSizeLong();
         uint16_t length = messageSize + 4;
 
-        unsigned char* buffer = new unsigned char[length];
+        std::vector<unsigned char> buffer(length);
 
         uint16_t networkShort = 0;
         networkShort = htons(messageSize);
-        memcpy(buffer, &networkShort, sizeof(networkShort));
+        memcpy(buffer.data(), &networkShort, sizeof(networkShort));
 
         networkShort = htons(static_cast<uint16_t>(messageId));
-        memcpy(buffer + 2, &networkShort, sizeof(networkShort));
+        memcpy(buffer.data() + 2, &networkShort, sizeof(networkShort));
 
-        message->SerializeToArray(buffer + 4, messageSize);
+        message->SerializeToArray(buffer.data() + 4, messageSize);
 
-        ssize_t wrote = WriteFully(buffer, length);
+        ssize_t wrote = WriteFully(buffer.data(), length);
         if (wrote < 0) {
             Logger::instance()->info("Error sending %s, messageId: %d\n", MessageName(messageId).c_str(), messageId);
         }
@@ -193,7 +204,6 @@ private:
             Logger::instance()->info("Sent %s, messageId: %d, wrote %d bytes\n", MessageName(messageId).c_str(), messageId, wrote);
         }
 
-        delete[] buffer;
         return wrote == static_cast<ssize_t>(length);
     }
 
@@ -220,9 +230,8 @@ private:
         Logger::instance()->info("Read %s. length: %d, messageId: %d\n", MessageName(messageId).c_str(), length, messageId);
         
         if (length > 0) {
-            unsigned char* buffer = new unsigned char[length];
-            readBytes = ReadFully(buffer, length);
-            delete[] buffer;
+            std::vector<unsigned char> buffer(length);
+            readBytes = ReadFully(buffer.data(), length);
             if (readBytes != (ssize_t)length) {
                 Logger::instance()->info("Error reading payload, read bytes: %d, expected: %d, errno: %s\n", readBytes, length, strerror(errno));
                 return MessageId::Invalid;
@@ -233,6 +242,7 @@ private:
     }
 
     int m_fd;
+    uint64_t m_handoffToken;
 };
 #pragma endregion AAWirelessLauncher
 
@@ -242,13 +252,20 @@ void AAWirelessProfile::Release() {
 }
 
 void AAWirelessProfile::NewConnection(DBus::Path path, std::shared_ptr<DBus::FileDescriptor> fd, DBus::Properties fdProperties) {
+    if (!fd || fd->descriptor() < 0) {
+        Logger::instance()->info("AA Wireless NewConnection received invalid fd\n");
+        return;
+    }
     Logger::instance()->info("AA Wireless NewConnection\n");
     Logger::instance()->info("Path: %s, fd: %d\n", path.c_str(), fd->descriptor());
 
-    BluetoothHandler::instance().notifyHandoffStarted();
-    AAWirelessLauncher(fd->descriptor()).launch();
-    sync();
-    Logger::instance()->info("Bluetooth launch sequence completed\n");
+    const uint64_t handoffToken = BluetoothHandler::instance().notifyHandoffStarted();
+    // Run RFCOMM handshake off the D-Bus DispatcherThread so D-Bus replies,
+    // HSP notifications, and stopConnectWithRetry() never block for up to 10s.
+    std::thread([fd, handoffToken]() {
+        AAWirelessLauncher(fd->descriptor(), handoffToken).launch();
+        Logger::instance()->info("Bluetooth launch sequence completed\n");
+    }).detach();
 }
 
 void AAWirelessProfile::RequestDisconnection(DBus::Path path) {
@@ -264,18 +281,31 @@ AAWirelessProfile::AAWirelessProfile(DBus::Path path): BluezProfile(path) {};
 #pragma endregion AAWirelessProfile
 
 #pragma region HSPHSProfile
+void HSPHSProfile::closeConnection() {
+    std::lock_guard<std::mutex> lock(m_fdMutex);
+    m_activeFd.reset();
+}
+
 void HSPHSProfile::Release() {
     Logger::instance()->info("HSP HS Release\n");
+    closeConnection();
 }
 
 void HSPHSProfile::NewConnection(DBus::Path path, std::shared_ptr<DBus::FileDescriptor> fd, DBus::Properties fdProperties) {
+    if (!fd || fd->descriptor() < 0) {
+        Logger::instance()->info("HSP HS NewConnection received invalid fd\n");
+        return;
+    }
     Logger::instance()->info("HSP HS NewConnection\n");
     Logger::instance()->info("Path: %s, fd: %d\n", path.c_str(), fd->descriptor());
+    std::lock_guard<std::mutex> lock(m_fdMutex);
+    m_activeFd = std::move(fd);
 }
 
 void HSPHSProfile::RequestDisconnection(DBus::Path path) {
     Logger::instance()->info("HSP HS RequestDisconnection\n");
     Logger::instance()->info("Path: %s\n", path.c_str());
+    closeConnection();
 }
 
 HSPHSProfile::HSPHSProfile(DBus::Path path): BluezProfile(path) {};

@@ -125,7 +125,7 @@ bool UsbManager::enableDefaultAndWaitForAccessory(std::chrono::milliseconds time
         std::string state;
         if (stateFile.is_open() && std::getline(stateFile, state) && state != "not attached") {
             disableGadget();
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
     }
 

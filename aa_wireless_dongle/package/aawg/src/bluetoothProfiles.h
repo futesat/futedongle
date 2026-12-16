@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
+
 #include "bluetoothCommon.h"
 
 class BluezProfile: public DBus::Object {
@@ -28,6 +31,7 @@ private:
 class HSPHSProfile: public BluezProfile {
 public:
     static std::shared_ptr<HSPHSProfile> create(DBus::Path path);
+    void closeConnection();
 
 private:
     void Release() override;
@@ -35,4 +39,7 @@ private:
     void RequestDisconnection(DBus::Path path) override;
 
     HSPHSProfile(DBus::Path path);
+
+    std::mutex m_fdMutex;
+    std::shared_ptr<DBus::FileDescriptor> m_activeFd;
 };

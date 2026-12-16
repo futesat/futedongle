@@ -25,11 +25,14 @@ void empty_signal_handler(int signal) {
     // Empty. We don't want to do anything but interrupt the thread.
 }
 
-ssize_t AAWProxy::readFully(int fd, unsigned char *buffer, size_t nbyte) {
+ssize_t AAWProxy::readFully(int fd, unsigned char *buffer, size_t nbyte, const std::atomic<bool>* should_exit) {
     size_t remaining_bytes = nbyte;
     while (remaining_bytes > 0) {
         ssize_t len = read(fd, buffer, remaining_bytes);
 
+        if (len < 0 && errno == EINTR && (!should_exit || !should_exit->load())) {
+            continue;
+        }
         if (len <= 0) {
             // Error, cannot read more.
             return len;
@@ -42,16 +45,20 @@ ssize_t AAWProxy::readFully(int fd, unsigned char *buffer, size_t nbyte) {
     return nbyte;
 }
 
-ssize_t AAWProxy::writeFully(int fd, const unsigned char *buffer, size_t nbyte) {
+ssize_t AAWProxy::writeFully(int fd, const unsigned char *buffer, size_t nbyte, const std::atomic<bool>* should_exit) {
     size_t remaining_bytes = nbyte;
     int usb_enodev_retries = 0;
     while (remaining_bytes > 0) {
         ssize_t len = write(fd, buffer, remaining_bytes);
 
         if (len < 0) {
+            if (errno == EINTR && (!should_exit || !should_exit->load())) {
+                continue;
+            }
             // In f_accessory.c, acc_write() returns -ENODEV immediately if dev->online
             // momentarily drops to 0 during a USB host SET_CONFIGURATION transition.
-            if (fd == m_usb_fd && (errno == ENODEV || errno == EAGAIN) && usb_enodev_retries < 15) {
+            if (fd == m_usb_fd && (errno == ENODEV || errno == EAGAIN) &&
+                (!should_exit || !should_exit->load()) && usb_enodev_retries < 15) {
                 ++usb_enodev_retries;
                 usleep(20000);
                 continue;
@@ -70,9 +77,9 @@ ssize_t AAWProxy::writeFully(int fd, const unsigned char *buffer, size_t nbyte) 
     return nbyte;
 }
 
-ssize_t AAWProxy::readMessage(int fd, unsigned char *buffer, size_t buffer_len) {
+ssize_t AAWProxy::readMessage(int fd, unsigned char *buffer, size_t buffer_len, const std::atomic<bool>* should_exit) {
     size_t header_length = 4;
-    if (ssize_t len = readFully(fd, buffer, header_length); len <= 0) {
+    if (ssize_t len = readFully(fd, buffer, header_length, should_exit); len <= 0) {
         return len;
     }
 
@@ -91,7 +98,7 @@ ssize_t AAWProxy::readMessage(int fd, unsigned char *buffer, size_t buffer_len) 
         return -1;
     }
 
-    if (ssize_t len = readFully(fd, buffer + header_length, message_length); len <= 0) {
+    if (ssize_t len = readFully(fd, buffer + header_length, message_length, should_exit); len <= 0) {
         return len;
     }
 
@@ -130,8 +137,12 @@ void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit)
     while (!should_exit) {
         // Read
         ssize_t len = read_message
-            ? readMessage(read_fd, buffer.data(), buffer.size())
+            ? readMessage(read_fd, buffer.data(), buffer.size(), &should_exit)
             : read(read_fd, buffer.data(), USB_BULK_BUFFER_LEN);
+
+        if (len < 0 && errno == EINTR && !should_exit) {
+            continue;
+        }
 
         if (len <= 0) {
             // Start logging read/write details if there is an error.
@@ -153,7 +164,7 @@ void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit)
         }
 
         // Write
-        ssize_t wlen = writeFully(write_fd, buffer.data(), len);
+        ssize_t wlen = writeFully(write_fd, buffer.data(), len, &should_exit);
 
         if (wlen <= 0) {
             // Start logging read/write details if there is an error.
@@ -424,6 +435,17 @@ void AAWProxy::handleClient(int server_sock) {
         }
     }
 
+    // Enable TCP keepalive so genuinely dead Wi-Fi peers drop in ~11s without
+    // killing an idle-but-alive session when switching to the car radio.
+    int keepAlive = 1;
+    int keepIdle = 5;
+    int keepIntvl = 2;
+    int keepCnt = 3;
+    setsockopt(m_tcp_fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+    setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+    setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, sizeof(keepIntvl));
+    setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, sizeof(keepCnt));
+
     // Setup signal handler
     struct sigaction sa;
     sa.sa_handler = empty_signal_handler;
@@ -432,6 +454,13 @@ void AAWProxy::handleClient(int server_sock) {
     if (sigaction(SIGUSR1, &sa, NULL)) {
         Logger::instance()->info("Adding signal handler failed: %s\n", strerror(errno));
     }
+
+    // Relax receive timeout once handshake completes so brief background pauses don't abort AA
+    struct timeval fwdRcvTv = {
+        .tv_sec = 60,
+        .tv_usec = 0,
+    };
+    setsockopt(m_tcp_fd, SOL_SOCKET, SO_RCVTIMEO, &fwdRcvTv, sizeof(fwdRcvTv));
 
     Logger::instance()->info("Forwarding data between TCP and USB\n");
     StatusLed::instance().setMode(LedMode::StreamingActive);

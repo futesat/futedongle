@@ -20,9 +20,9 @@ private:
     void forward(ProxyDirection direction, std::atomic<bool>& should_exit);
     void stopForwarding(std::atomic<bool>& should_exit);
 
-    ssize_t readFully(int fd, unsigned char *buf, size_t nbyte);
-    ssize_t writeFully(int fd, const unsigned char *buf, size_t nbyte);
-    ssize_t readMessage(int fd, unsigned char *buf, size_t nbyte);
+    ssize_t readFully(int fd, unsigned char *buf, size_t nbyte, const std::atomic<bool>* should_exit = nullptr);
+    ssize_t writeFully(int fd, const unsigned char *buf, size_t nbyte, const std::atomic<bool>* should_exit = nullptr);
+    ssize_t readMessage(int fd, unsigned char *buf, size_t nbyte, const std::atomic<bool>* should_exit = nullptr);
 
     bool openUsbAccessory();
     bool shouldDoEarlyVersionExchange();

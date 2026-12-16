@@ -76,7 +76,13 @@ DBus::ManagedObjects BluetoothHandler::getBluezObjects() {
 }
 
 void BluetoothHandler::initAdapter() {
-    DBus::ManagedObjects objects = getBluezObjects();
+    DBus::ManagedObjects objects;
+    try {
+        objects = getBluezObjects();
+    } catch (DBus::Error& e) {
+        Logger::instance()->info("Failed to query BlueZ adapters: %s\n", e.what());
+        return;
+    }
 
     std::string adapter_path;
     for (auto const& [path, interfaces]: objects) {
@@ -131,82 +137,127 @@ void BluetoothHandler::setPairable(bool pairable) {
     try {
         m_adapter->discoverable->set_value(pairable);
         m_adapter->pairable->set_value(pairable);
-        Logger::instance()->info("Bluetooth adapter is now discoverable and pairable\n");
+        Logger::instance()->info("Bluetooth adapter is now %s\n",
+                                 pairable ? "discoverable and pairable" : "non-discoverable and non-pairable");
     } catch (DBus::Error& e) {
         Logger::instance()->info("Failed to set bluetooth discoverable/pairable: %s\n", e.what());
     }
 }
 
 void BluetoothHandler::exportProfiles() {
+    if (m_profilesExported) {
+        return;
+    }
+
     std::shared_ptr<DBus::ObjectProxy> bluezObject = m_connection->create_object_proxy(BLUEZ_BUS_NAME, BLUEZ_OBJECT_PATH);
     DBus::MethodProxy registerProfile = *(bluezObject->create_method<void(DBus::Path, std::string, DBus::Properties)>(INTERFACE_BLUEZ_PROFILE_MANAGER, "RegisterProfile"));
 
+    auto registerProfileSafe = [&](const char* path, const char* uuid, const DBus::Properties& props, const char* label) -> bool {
+        try {
+            registerProfile(path, uuid, props);
+            Logger::instance()->info("%s\n", label);
+            return true;
+        } catch (DBus::Error& e) {
+            std::string errMsg = e.what() ? e.what() : "";
+            if (errMsg.find("AlreadyExists") != std::string::npos) {
+                return true;
+            }
+            Logger::instance()->info("Failed to register %s: %s\n", label, errMsg.c_str());
+            return false;
+        }
+    };
+
     // Register AA Wireless Profile
-    m_aawProfile = AAWirelessProfile::create(AAWG_PROFILE_OBJECT_PATH);
-    if (m_connection->register_object(m_aawProfile, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
-        Logger::instance()->info("Failed to register AA Wireless profile\n");
+    if (!m_aawProfile) {
+        m_aawProfile = AAWirelessProfile::create(AAWG_PROFILE_OBJECT_PATH);
+        if (m_connection->register_object(m_aawProfile, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
+            Logger::instance()->info("Failed to register AA Wireless profile\n");
+        }
     }
 
-    registerProfile(AAWG_PROFILE_OBJECT_PATH, AAWG_PROFILE_UUID, {
+    bool aawOk = registerProfileSafe(AAWG_PROFILE_OBJECT_PATH, AAWG_PROFILE_UUID, {
         {"Name", DBus::Variant("AA Wireless")},
         {"Role", DBus::Variant("server")},
         {"Channel", DBus::Variant(uint16_t(8))},
         {"RequireAuthentication", DBus::Variant(false)},
         {"RequireAuthorization", DBus::Variant(false)},
         {"AutoConnect", DBus::Variant(true)},
-    });
-    Logger::instance()->info("Bluetooth AA Wireless profile active\n");
+    }, "Bluetooth AA Wireless profile active");
 
+    bool hspOk = true;
     if (Config::instance()->getConnectionStrategy() != ConnectionStrategy::DONGLE_MODE) {
         // Register HSP Handset profile
-        m_hspProfile = HSPHSProfile::create(HSP_HS_PROFILE_OBJECT_PATH);
-        if (m_connection->register_object(m_hspProfile, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
-            Logger::instance()->info("Failed to register HSP Handset profile\n");
+        if (!m_hspProfile) {
+            m_hspProfile = HSPHSProfile::create(HSP_HS_PROFILE_OBJECT_PATH);
+            if (m_connection->register_object(m_hspProfile, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
+                Logger::instance()->info("Failed to register HSP Handset profile\n");
+            }
         }
-        registerProfile(HSP_HS_PROFILE_OBJECT_PATH, HSP_HS_UUID, {
+        hspOk = registerProfileSafe(HSP_HS_PROFILE_OBJECT_PATH, HSP_HS_UUID, {
             {"Name", DBus::Variant("HSP HS")},
             {"RequireAuthorization", DBus::Variant(false)},
             {"AutoConnect", DBus::Variant(true)},
-        });
-        Logger::instance()->info("HSP Handset profile active\n");
+        }, "HSP Handset profile active");
     }
+
+    m_profilesExported = (aawOk && hspOk);
 }
 
 void BluetoothHandler::startAdvertising() {
-    if (!m_adapter) {
+    if (!m_adapter || m_isAdvertising) {
         return;
     }
 
-    // Register Advertisement Object
-    m_leAdvertisement = BLEAdvertisement::create(LE_ADVERTISEMENT_OBJECT_PATH);
+    if (!m_leAdvertisement) {
+        m_leAdvertisement = BLEAdvertisement::create(LE_ADVERTISEMENT_OBJECT_PATH);
+        m_leAdvertisement->type->set_value("peripheral");
+        m_leAdvertisement->serviceUUIDs->set_value(std::vector<std::string>{AAWG_PROFILE_UUID});
+        m_leAdvertisement->localName->set_value(m_adapterAlias);
 
-    m_leAdvertisement->type->set_value("peripheral");
-    m_leAdvertisement->serviceUUIDs->set_value(std::vector<std::string>{AAWG_PROFILE_UUID});
-    m_leAdvertisement->localName->set_value(m_adapterAlias);
-
-    if (m_connection->register_object(m_leAdvertisement, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
-        Logger::instance()->info("Failed to register BLE Advertisement\n");
+        if (m_connection->register_object(m_leAdvertisement, DBus::ThreadForCalling::DispatcherThread) != DBus::RegistrationStatus::Success) {
+            Logger::instance()->info("Failed to register BLE Advertisement object\n");
+            m_leAdvertisement.reset();
+            return;
+        }
     }
 
-    (*m_adapter->registerAdvertisement)(LE_ADVERTISEMENT_OBJECT_PATH, {});
-    Logger::instance()->info("BLE Advertisement started\n");
+    try {
+        (*m_adapter->registerAdvertisement)(LE_ADVERTISEMENT_OBJECT_PATH, {});
+        m_isAdvertising = true;
+        Logger::instance()->info("BLE Advertisement started\n");
+    } catch (DBus::Error& e) {
+        std::string errMsg = e.what() ? e.what() : "";
+        if (errMsg.find("AlreadyExists") != std::string::npos) {
+            m_isAdvertising = true;
+        } else {
+            Logger::instance()->info("Failed to start BLE Advertisement: %s\n", errMsg.c_str());
+        }
+    }
 }
 
 void BluetoothHandler::stopAdvertising() {
-    if (!m_adapter) {
+    if (!m_adapter || !m_isAdvertising) {
         return;
     }
 
-    (*m_adapter->unregisterAdvertisement)(LE_ADVERTISEMENT_OBJECT_PATH);
-    Logger::instance()->info("BLE Advertisement stopped\n");
+    try {
+        (*m_adapter->unregisterAdvertisement)(LE_ADVERTISEMENT_OBJECT_PATH);
+        Logger::instance()->info("BLE Advertisement stopped\n");
+    } catch (DBus::Error& e) {
+        Logger::instance()->info("Failed to stop BLE Advertisement: %s\n", e.what());
+    }
+    m_isAdvertising = false;
 }
 
-void BluetoothHandler::notifyHandoffStarted() {
+uint64_t BluetoothHandler::notifyHandoffStarted() {
     m_lastHandoffTimestampMs.store(currentTimeMs());
+    return m_handoffSeq.fetch_add(1) + 1;
 }
 
-void BluetoothHandler::clearHandoffInProgress() {
-    m_lastHandoffTimestampMs.store(0);
+void BluetoothHandler::clearHandoffInProgress(uint64_t token) {
+    if (token == 0 || m_handoffSeq.load() == token) {
+        m_lastHandoffTimestampMs.store(0);
+    }
 }
 
 bool BluetoothHandler::isHandoffInProgress() const {
@@ -243,14 +294,24 @@ bool BluetoothHandler::connectDevice() {
         c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     }
 
-    DBus::ManagedObjects objects = getBluezObjects();
+    DBus::ManagedObjects objects;
+    try {
+        objects = getBluezObjects();
+    } catch (DBus::Error& e) {
+        Logger::instance()->info("Failed to query BlueZ devices: %s\n", e.what());
+        return false;
+    }
 
     std::vector<std::string> connected_paths;
     std::vector<std::string> disconnected_paths;
     for (auto const& [path, interfaces]: objects) {
         for (auto const& [interface, properties]: interfaces) {
             if (interface == INTERFACE_BLUEZ_DEVICE) {
-                if (auto it = properties.find("Paired"); it != properties.end() && !it->second.to_bool()) {
+                bool isPaired = true;
+                if (auto it = properties.find("Paired"); it != properties.end()) {
+                    try { isPaired = it->second.to_bool(); } catch (...) {}
+                }
+                if (!isPaired) {
                     Logger::instance()->info("Skipping unpaired bluetooth device at path: %s\n", path.c_str());
                     continue;
                 }
@@ -310,7 +371,7 @@ bool BluetoothHandler::connectDevice() {
 
     constexpr int DBUS_CONNECT_TIMEOUT_MS = 7500;
     constexpr int DBUS_DISCONNECT_TIMEOUT_MS = 5000;
-    constexpr int64_t ACL_HANDOFF_GRACE_MS = 15000;
+    constexpr int64_t ACL_HANDOFF_GRACE_MS = 8000;
 
     for (const std::string &device_path: device_paths) {
         if (isHandoffInProgress()) {
@@ -389,8 +450,8 @@ bool BluetoothHandler::connectDevice() {
                 try {
                     callDisconnect();
                 } catch (DBus::Error&) {}
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                return false;
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                continue;
             }
 
             if (m_aclConnectedPath == device_path) {
@@ -400,45 +461,71 @@ bool BluetoothHandler::connectDevice() {
 
             Logger::instance()->info("Trying to connect bluetooth device at path: %s\n", device_path.c_str());
 
+            auto isUnreachableError = [](const std::string& msg) {
+                return msg.find("page-timeout") != std::string::npos ||
+                       msg.find("Host is down") != std::string::npos ||
+                       msg.find("Did not receive a response") != std::string::npos ||
+                       msg.find("NoReply") != std::string::npos ||
+                       msg.find("TimedOut") != std::string::npos;
+            };
+
+            auto waitForAclHandoff = [&](const char* reason) -> bool {
+                if (!checkIsConnected()) {
+                    return false;
+                }
+                m_aclConnectedPath = device_path;
+                m_aclConnectedSinceMs = currentTimeMs();
+                Logger::instance()->info(
+                    "Bluetooth ACL connected at %s (%s; waiting for AA Wireless RFCOMM)\n",
+                    device_path.c_str(), reason);
+                return true;
+            };
+
             if (isDongleMode) {
                 callConnectProfile("");
             } else {
+                bool profileConnected = false;
                 try {
                     callConnectProfile(HSP_AG_UUID);
+                    profileConnected = true;
                 } catch (DBus::Error& hspErr) {
                     if (isHandoffInProgress()) {
                         return true;
                     }
-                    if (checkIsConnected()) {
-                        m_aclConnectedPath = device_path;
-                        m_aclConnectedSinceMs = currentTimeMs();
-                        Logger::instance()->info(
-                            "Bluetooth ACL connected at %s (HSP refused; waiting for AA Wireless RFCOMM)\n",
-                            device_path.c_str());
-                        return true;
-                    }
 
                     std::string errMsg = hspErr.what() ? hspErr.what() : "";
-                    if (errMsg.find("page-timeout") != std::string::npos ||
-                        errMsg.find("Host is down") != std::string::npos ||
-                        errMsg.find("Did not receive a response") != std::string::npos ||
-                        errMsg.find("NoReply") != std::string::npos ||
-                        errMsg.find("TimedOut") != std::string::npos) {
+                    if (isUnreachableError(errMsg)) {
+                        if (waitForAclHandoff("HSP timeout")) {
+                            return true;
+                        }
                         throw;
                     }
-                    Logger::instance()->info("ConnectProfile(HSP_AG) failed (%s), falling back to Device1.Connect()\n", errMsg.c_str());
+
+                    Logger::instance()->info(
+                        "ConnectProfile(HSP_AG) failed (%s), trying AA Wireless / Device1.Connect()\n",
+                        errMsg.c_str());
                     try {
-                        callConnectAll();
-                    } catch (DBus::Error&) {
+                        callConnectProfile(AAWG_PROFILE_UUID);
+                        profileConnected = true;
+                    } catch (DBus::Error& aawErr) {
                         if (isHandoffInProgress()) {
                             return true;
                         }
-                        if (checkIsConnected()) {
-                            m_aclConnectedPath = device_path;
-                            m_aclConnectedSinceMs = currentTimeMs();
-                            Logger::instance()->info(
-                                "Bluetooth ACL connected at %s after Connect() fallback; waiting for AA Wireless RFCOMM\n",
-                                device_path.c_str());
+                        std::string aawMsg = aawErr.what() ? aawErr.what() : "";
+                        if (!isUnreachableError(aawMsg)) {
+                            try {
+                                callConnectAll();
+                                profileConnected = true;
+                            } catch (DBus::Error&) {
+                                if (isHandoffInProgress()) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!profileConnected) {
+                        if (waitForAclHandoff("profile refused")) {
                             return true;
                         }
                         throw;
@@ -473,7 +560,10 @@ void BluetoothHandler::retryConnectLoop(std::future<void> connectWithRetryFuture
     int32_t failedAttempts = 0;
 
     while (!should_exit) {
-        const bool connected = connectDevice();
+        if (!m_adapter || !m_profilesExported) {
+            powerOn();
+        }
+        const bool connected = m_adapter ? connectDevice() : false;
 
         // While ACL/handoff is active, poll state every 3s with zero RF paging.
         // When disconnected, retry quickly (2s) on the first 3 attempts so the
@@ -515,6 +605,9 @@ void BluetoothHandler::powerOn() {
     if (!m_adapter) {
         initAdapter();
     }
+    if (!m_profilesExported) {
+        exportProfiles();
+    }
     if (!m_adapter) {
         return;
     }
@@ -537,16 +630,12 @@ void BluetoothHandler::powerOn() {
     setPairable(true);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    if (Config::instance()->getConnectionStrategy() == ConnectionStrategy::DONGLE_MODE) {
-        startAdvertising();
-    }
+    // Always advertise AA Wireless BLE service while searching so phones that
+    // refuse HSP (e.g. already on car HFP) can still wake up and open RFCOMM.
+    startAdvertising();
 }
 
 std::optional<std::thread> BluetoothHandler::connectWithRetry() {
-    if (!m_adapter) {
-        return std::nullopt;
-    }
-
     std::future<void> connectWithRetryFuture;
     {
         std::lock_guard<std::mutex> lock(m_retryMutex);
@@ -566,13 +655,15 @@ void BluetoothHandler::stopConnectWithRetry() {
 }
 
 void BluetoothHandler::powerOff() {
+    if (m_hspProfile) {
+        m_hspProfile->closeConnection();
+    }
+
     if (!m_adapter) {
         return;
     }
 
-    if (Config::instance()->getConnectionStrategy() == ConnectionStrategy::DONGLE_MODE) {
-        stopAdvertising();
-    }
+    stopAdvertising();
 
     // Keep hci0 powered ON for gte_telemetryd BLE GATT polling while disabling
     // Discoverable/Pairable so the phone stays on the car's native HFP audio.

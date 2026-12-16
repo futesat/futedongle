@@ -25,8 +25,8 @@ public:
 
     std::optional<std::thread> connectWithRetry();
     void stopConnectWithRetry();
-    void notifyHandoffStarted();
-    void clearHandoffInProgress();
+    uint64_t notifyHandoffStarted();
+    void clearHandoffInProgress(uint64_t token = 0);
 
 private:
     BluetoothHandler() {};
@@ -50,6 +50,7 @@ private:
     std::mutex m_retryMutex;
     std::shared_ptr<std::promise<void>> connectWithRetryPromise;
     std::atomic<int64_t> m_lastHandoffTimestampMs{0};
+    std::atomic<uint64_t> m_handoffSeq{0};
     int64_t m_aclConnectedSinceMs{0};
     std::string m_aclConnectedPath;
 
@@ -61,6 +62,8 @@ private:
     std::shared_ptr<HSPHSProfile> m_hspProfile;
 
     std::shared_ptr<BLEAdvertisement> m_leAdvertisement;
+    bool m_isAdvertising{false};
+    bool m_profilesExported{false};
 
     std::string m_adapterAlias;
 };
