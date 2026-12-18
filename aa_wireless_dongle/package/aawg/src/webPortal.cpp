@@ -420,7 +420,6 @@ std::string buildStatusJson() {
     bool tcpProxyActive = isTcpPortEstablished(5288);
     bool aawgdRunning = isProcessRunning("aawgd");
     bool garageInRange = (access("/var/run/garage_in_range", F_OK) == 0);
-    bool garageHoldActive = (access("/var/run/garage_hold", F_OK) == 0);
     bool garageOpenedOnce = (access("/var/run/garage_opened_once", F_OK) == 0);
     bool garageDisarmed = (access("/var/run/garage_disarmed", F_OK) == 0);
     bool garageProbingUsb = (access("/var/run/garage_probing_usb", F_OK) == 0);
@@ -428,7 +427,7 @@ std::string buildStatusJson() {
     bool garageOpenedArrival = (access("/var/run/garage_opened_arrival", F_OK) == 0);
     std::string garageIface = readFirstLine("/var/run/garage_iface");
     if (garageIface.empty()) {
-        garageIface = "wlan0";
+        garageIface = "wlan1";
     }
     int undervoltageCount = countUndervoltageEvents();
 
@@ -440,7 +439,7 @@ std::string buildStatusJson() {
     if (cfg["AAWG_CONNECTION_STRATEGY"] == "0" && btAlias.rfind("AndroidAuto-", 0) != 0) {
         btAlias = "AndroidAuto-" + btAlias;
     }
-    bool btPairable = aawgdRunning && !tcpProxyActive && !garageHoldActive;
+    bool btPairable = aawgdRunning && !tcpProxyActive;
     auto pairedPhones = readPairedBluetoothPhones(cfg["AAWG_OBD_BLE_MAC"]);
     std::ostringstream pairedJson;
     pairedJson << "[";
@@ -517,7 +516,6 @@ std::string buildStatusJson() {
     out << "\"garage_iface\":\"" << jsonEscape(garageIface) << "\",";
     out << "\"garage_probing\":" << (garageProbingUsb ? "true" : "false") << ",";
     out << "\"garage_in_range\":" << (garageInRange ? "true" : "false") << ",";
-    out << "\"garage_hold_active\":" << (garageHoldActive ? "true" : "false") << ",";
     out << "\"garage_opened_once\":" << (garageOpenedOnce ? "true" : "false") << ",";
     out << "\"garage_disarmed\":" << (garageDisarmed ? "true" : "false") << ",";
     out << "\"garage_armed_arrival\":" << (garageArmedArrival ? "true" : "false") << ",";
@@ -688,6 +686,8 @@ std::map<std::string, std::string> readConfigMap() {
         {"AAWG_ENABLE_WEB_PORTAL", "1"},
         {"AAWG_ENABLE_OBD_TELEMETRY", "1"},
         {"AAWG_OBD_BLE_MAC", ""},
+        {"AAWG_OBD_MFSW_OK_GARAGE", "1"},
+        {"AAWG_OBD_MFSW_OK_SIG", ""},
         {"AAWG_ENABLE_GARAGE_OPEN", "1"},
         {"AAWG_GARAGE_WIFI_SSID", "MyGarageWiFi"},
         {"AAWG_GARAGE_WIFI_HIDDEN", "1"},
@@ -697,9 +697,11 @@ std::map<std::string, std::string> readConfigMap() {
         {"AAWG_GARAGE_UDP_PORT", "9876"},
         {"AAWG_GARAGE_UDP_PAYLOAD", "OPEN_GARAGE"},
         {"AAWG_GARAGE_TIMEOUT_SEC", "8"},
-        {"AAWG_GARAGE_HOLD_UNTIL_START", "1"},
         {"AAWG_GARAGE_HOLD_TIMEOUT_SEC", "120"},
-        {"AAWG_GARAGE_ARRIVAL_OPEN", "1"}
+        {"AAWG_GARAGE_ARRIVAL_OPEN", "1"},
+        {"AAWG_GARAGE_PREVENTIVE_OPEN", "1"},
+        {"AAWG_GARAGE_PREVENTIVE_OPEN_SEC", "30"},
+        {"AAWG_GARAGE_PREVENTIVE_FORCE_RESEND", "0"}
     };
 
     // Load in priority order matching system init scripts: /etc -> /boot -> /persist
@@ -839,10 +841,12 @@ void handlePostConfig(int clientFd, const std::string& body) {
                    k == "AAWG_ENABLE_DEBUG_LOG" ||
                    k == "AAWG_ENABLE_WEB_PORTAL" ||
                    k == "AAWG_ENABLE_OBD_TELEMETRY" ||
+                   k == "AAWG_OBD_MFSW_OK_GARAGE" ||
                    k == "AAWG_ENABLE_GARAGE_OPEN" ||
                    k == "AAWG_GARAGE_WIFI_HIDDEN" ||
-                   k == "AAWG_GARAGE_HOLD_UNTIL_START" ||
-                   k == "AAWG_GARAGE_ARRIVAL_OPEN") {
+                   k == "AAWG_GARAGE_ARRIVAL_OPEN" ||
+                   k == "AAWG_GARAGE_PREVENTIVE_OPEN" ||
+                   k == "AAWG_GARAGE_PREVENTIVE_FORCE_RESEND") {
             if (val != "0" && val != "1") {
                 sendJsonError(clientFd, "400 Bad Request", k + " must be 0 or 1");
                 return;
@@ -861,6 +865,19 @@ void handlePostConfig(int clientFd, const std::string& body) {
             if (!isValidMacOrEmpty(val)) {
                 sendJsonError(clientFd, "400 Bad Request", "AAWG_OBD_BLE_MAC must be XX:XX:XX:XX:XX:XX or empty");
                 return;
+            }
+        } else if (k == "AAWG_OBD_MFSW_OK_SIG") {
+            if (!val.empty()) {
+                if (val.size() > 40) {
+                    sendJsonError(clientFd, "400 Bad Request", "AAWG_OBD_MFSW_OK_SIG is too long");
+                    return;
+                }
+                for (unsigned char c : val) {
+                    if (!isxdigit(c) && c != ':') {
+                        sendJsonError(clientFd, "400 Bad Request", "AAWG_OBD_MFSW_OK_SIG must use hex digits and ':' (e.g. 710:77A:1B35:0:FF:07)");
+                        return;
+                    }
+                }
             }
         } else if (k == "AAWG_GARAGE_WIFI_SSID") {
             if (!isPrintableAscii(val, 0, 32)) {
@@ -900,6 +917,11 @@ void handlePostConfig(int clientFd, const std::string& body) {
         } else if (k == "AAWG_GARAGE_HOLD_TIMEOUT_SEC") {
             if (!isValidIntInRange(val, 10, 600)) {
                 sendJsonError(clientFd, "400 Bad Request", "AAWG_GARAGE_HOLD_TIMEOUT_SEC must be between 10 and 600 seconds");
+                return;
+            }
+        } else if (k == "AAWG_GARAGE_PREVENTIVE_OPEN_SEC") {
+            if (!isValidIntInRange(val, 5, 300)) {
+                sendJsonError(clientFd, "400 Bad Request", "AAWG_GARAGE_PREVENTIVE_OPEN_SEC must be between 5 and 300 seconds");
                 return;
             }
         }
@@ -955,6 +977,12 @@ void handlePostConfig(int clientFd, const std::string& body) {
     } else {
         confContent << "#AAWG_OBD_BLE_MAC=\n";
     }
+    confContent << "AAWG_OBD_MFSW_OK_GARAGE=" << cfg["AAWG_OBD_MFSW_OK_GARAGE"] << "\n";
+    if (!cfg["AAWG_OBD_MFSW_OK_SIG"].empty()) {
+        confContent << "AAWG_OBD_MFSW_OK_SIG=" << cfg["AAWG_OBD_MFSW_OK_SIG"] << "\n";
+    } else {
+        confContent << "#AAWG_OBD_MFSW_OK_SIG=\n";
+    }
     confContent << "\n######## Garage Door Opener (S38garage_opener) ########\n\n"
                 << "## Probes the garage Wi-Fi AP at boot (without opening the door on keyfob unlock)\n"
                 << "## and sends the UDP trigger when the car START button is detected via OBD-II.\n"
@@ -967,9 +995,12 @@ void handlePostConfig(int clientFd, const std::string& body) {
                 << "AAWG_GARAGE_UDP_PORT=" << cfg["AAWG_GARAGE_UDP_PORT"] << "\n"
                 << "AAWG_GARAGE_UDP_PAYLOAD=" << shellQuote(cfg["AAWG_GARAGE_UDP_PAYLOAD"]) << "\n"
                 << "AAWG_GARAGE_TIMEOUT_SEC=" << cfg["AAWG_GARAGE_TIMEOUT_SEC"] << "\n"
-                << "AAWG_GARAGE_HOLD_UNTIL_START=" << cfg["AAWG_GARAGE_HOLD_UNTIL_START"] << "\n"
                 << "AAWG_GARAGE_HOLD_TIMEOUT_SEC=" << cfg["AAWG_GARAGE_HOLD_TIMEOUT_SEC"] << "\n"
-                << "AAWG_GARAGE_ARRIVAL_OPEN=" << cfg["AAWG_GARAGE_ARRIVAL_OPEN"] << "\n";
+                << "AAWG_GARAGE_ARRIVAL_OPEN=" << cfg["AAWG_GARAGE_ARRIVAL_OPEN"] << "\n"
+                << "## Preventive door trigger N seconds after joining the garage Wi-Fi on wlan1\n"
+                << "AAWG_GARAGE_PREVENTIVE_OPEN=" << cfg["AAWG_GARAGE_PREVENTIVE_OPEN"] << "\n"
+                << "AAWG_GARAGE_PREVENTIVE_OPEN_SEC=" << cfg["AAWG_GARAGE_PREVENTIVE_OPEN_SEC"] << "\n"
+                << "AAWG_GARAGE_PREVENTIVE_FORCE_RESEND=" << cfg["AAWG_GARAGE_PREVENTIVE_FORCE_RESEND"] << "\n";
 
     std::string serialized = confContent.str();
     int outFd = open(tmpPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -1005,6 +1036,8 @@ void handlePostConfig(int clientFd, const std::string& body) {
     const bool sshChanged = (cfg["AAWG_ENABLE_SSH"] != oldCfg["AAWG_ENABLE_SSH"]);
     const bool telemetryChanged = (cfg["AAWG_ENABLE_OBD_TELEMETRY"] != oldCfg["AAWG_ENABLE_OBD_TELEMETRY"] ||
                                    cfg["AAWG_OBD_BLE_MAC"] != oldCfg["AAWG_OBD_BLE_MAC"] ||
+                                   cfg["AAWG_OBD_MFSW_OK_GARAGE"] != oldCfg["AAWG_OBD_MFSW_OK_GARAGE"] ||
+                                   cfg["AAWG_OBD_MFSW_OK_SIG"] != oldCfg["AAWG_OBD_MFSW_OK_SIG"] ||
                                    cfg["AAWG_ENABLE_GARAGE_OPEN"] != oldCfg["AAWG_ENABLE_GARAGE_OPEN"]);
     const bool wifiChanged = (cfg["AAWG_WIFI_SSID"] != oldCfg["AAWG_WIFI_SSID"] ||
                               cfg["AAWG_WIFI_PASSWORD"] != oldCfg["AAWG_WIFI_PASSWORD"] ||
@@ -1113,9 +1146,26 @@ void handlePostActions(int clientFd, const std::string& body) {
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
                          "{\"ok\":true,\"message\":\"Captured diagnostic snapshot to /boot/car_debug.log.\"}");
     } else if (action == "open_garage_now") {
-        (void)system("(/etc/init.d/S38garage_opener fire) </dev/null >/dev/null 2>&1 &");
+        (void)system("(/etc/init.d/S38garage_opener manual) </dev/null >/dev/null 2>&1 &");
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
-                         "{\"ok\":true,\"message\":\"Fired garage door opener command.\"}");
+                         "{\"ok\":true,\"message\":\"Fired garage door opener command via wlan1.\"}");
+    } else if (action == "learn_mfsw_ok") {
+        std::ofstream lf("/var/run/mfsw_learn_request", std::ios::out | std::ios::trunc);
+        if (lf.is_open()) {
+            lf << "1\n";
+            lf.close();
+        }
+        sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
+                         "{\"ok\":true,\"message\":\"Started Wheel 'OK' learning: keep hands off for 3s, then follow the Car tab prompt to hold 'OK'!\"}");
+    } else if (action == "clear_mfsw_ok") {
+        unlink("/persist/mfsw_ok_signature.txt");
+        unlink("/var/run/mfsw_learn_request");
+        sync();
+        if (access("/etc/init.d/S42gte_telemetry", X_OK) == 0) {
+            (void)system("(/etc/init.d/S42gte_telemetry restart) </dev/null >/dev/null 2>&1 &");
+        }
+        sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
+                         "{\"ok\":true,\"message\":\"Cleared learned Steering Wheel 'OK' signature.\"}");
     } else if (action == "reboot") {
         sendHttpResponse(clientFd, "200 OK", "application/json; charset=utf-8",
                          "{\"ok\":true,\"message\":\"Rebooting dongle in 1 second...\"}");
@@ -1191,14 +1241,6 @@ void handleClientConnection(int clientFd) {
     if (qPos != std::string::npos) {
         path = rawTarget.substr(0, qPos);
         queryStr = rawTarget.substr(qPos + 1);
-    }
-
-    // Captive portal / connectivity check bypass for Android & iOS (HTTP 204 No Content)
-    if (method == "GET" && (path == "/generate_204" || path == "/gen_204" ||
-                            path == "/ncsi.txt" || path == "/hotspot-detect.html" ||
-                            path == "/canonical.html")) {
-        sendHttpResponse(clientFd, "204 No Content", "text/plain", "");
-        return;
     }
 
     if (method == "GET" && (path == "/" || path == "/index.html")) {

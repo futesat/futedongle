@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -28,6 +31,13 @@ public:
     uint64_t notifyHandoffStarted();
     void clearHandoffInProgress(uint64_t token = 0);
 
+    void setTcpListening(bool listening);
+    void notifyTcpSessionAccepted(std::function<bool(int64_t staleThresholdMs)> staleAborter);
+    void notifyTcpSessionEnded();
+    uint64_t getAcceptedTcpSessionSeq();
+    bool waitForTcpListenerReady(std::chrono::milliseconds timeout);
+    bool waitForTcpSessionAcceptedSince(uint64_t prevSeq, std::chrono::milliseconds timeout);
+
 private:
     BluetoothHandler() {};
     BluetoothHandler(BluetoothHandler const&);
@@ -51,6 +61,12 @@ private:
     std::shared_ptr<std::promise<void>> connectWithRetryPromise;
     std::atomic<int64_t> m_lastHandoffTimestampMs{0};
     std::atomic<uint64_t> m_handoffSeq{0};
+    std::mutex m_tcpStateMutex;
+    std::condition_variable m_tcpStateCv;
+    bool m_tcpListening{false};
+    bool m_tcpSessionActive{false};
+    uint64_t m_acceptedTcpSessionSeq{0};
+    std::function<bool(int64_t)> m_staleProxyAborter;
     int64_t m_aclConnectedSinceMs{0};
     std::string m_aclConnectedPath;
 

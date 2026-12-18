@@ -30,7 +30,10 @@ DIY Wireless Android Auto adapter built on Buildroot and Raspberry Pi (optimized
 - **Zero-Interference Dual-Bluetooth Architecture**:
   - `aawgd` uses Classic Bluetooth (BR/EDR RFCOMM) only during initial phone discovery and switches `hci0` to `setPairable(false)` while keeping the controller powered on after Wi-Fi handoff.
   - `gte_telemetryd` uses **Bluetooth Low Energy (BLE 5.2 GATT)** via `IOS-Vlink` (Service `0x18F0`, Write RX `0x2AF1`, Notify TX `0x2AF0`), requiring no Classic PIN pairing and avoiding RFCOMM contention.
-  - `aawgd` automatically filters out Vgate/OBD adapters (`IOS-Vlink`, `Android-Vlink`, `Vgate`, `OBD`) during phone Bluetooth paging and pauses paging whenever `/var/run/garage_firing` is active.
+  - `aawgd` automatically filters out Vgate/OBD adapters (`IOS-Vlink`, `Android-Vlink`, `Vgate`, `OBD`) during phone Bluetooth paging, while `gte_telemetryd` automatically yields `hci0` whenever Android Auto (`:5288`) is connecting or reconnecting.
+- **Dedicated Dual-Wi-Fi Architecture (`wlan0` + `wlan1`)**:
+  - Onboard `wlan0` (`brcmfmac`) is 100% dedicated to the 5 GHz Android Auto Access Point from boot (`0s` delay).
+  - External USB Wi-Fi `wlan1` (e.g. Cudy WU650 `RTL8811CU`) handles all garage Wi-Fi probing, Car-`START` / preventive departure triggers, and arrival auto-opening without ever interrupting Android Auto.
 - **Persistent Partition (`/persist`)**:
   - Stores paired Bluetooth link keys, live web portal overrides (`/persist/aawgd.conf`), and cumulative Electric (`E-Mode`) vs Hybrid (`1.4 TSI`) lifetime kilometer counters (`/persist/gte_lifetime.txt`) across reboots and read-only rootfs mounts.
 
@@ -40,18 +43,14 @@ DIY Wireless Android Auto adapter built on Buildroot and Raspberry Pi (optimized
 
 ```mermaid
 flowchart TD
-    Boot["Boot (Klemme 30G USB 5V Power)"] --> S38["S38garage_opener start (2.4 GHz Garage Wi-Fi Probe)"]
-    S38 -->|In range: keep link + /var/run/garage_hold| S41["S41bluetooth"]
-    S38 -->|Not in range| S40["S40network (5 GHz AP 10.0.0.1/24)"]
-    S40 --> S41
-    S41 --> S42["S42gte_telemetry (BLE Vgate iCar Pro 2S Daemon)"]
-    S42 --> S43{"S43garage_gate: hold active?"}
-    S42 -->|Polls 010C + ATRV every 350ms| StartCheck{"Car START Pressed? (Klemme 15 / READY)"}
-    StartCheck -->|Yes & garage held| Fire["S38garage_opener fire (UDP burst over held link)"]
-    Fire -->|Hold released| S43
-    S43 -->|Released or timeout| AP["ifup wlan0 (5 GHz AP)"]
-    AP --> S93["S93aawgd (Wireless Android Auto Proxy + Web Portal :80)"]
-    S42 -->|Writes atomic JSON every 1.2s| TelemetryJSON["/var/run/gte_telemetry.json"]
+    Boot["Boot (Klemme 30G USB 5V Power)"] --> S36["S36usb_gadget (Early USB Gadget Bind)"]
+    S36 --> S38["S38garage_opener start (Async wlan1 Garage Probe)"]
+    S38 --> S39["S39hostapd_conf + S40network (5 GHz AP on wlan0 10.0.0.1/24)"]
+    S39 --> S41["S41bluetooth + S42gte_telemetry (BLE Vgate iCar Pro 2S)"]
+    S41 --> S80["S80dnsmasq + S90bt_agent + S93aawgd + S95web_portal"]
+    S42 -->|Car START on Klemme 15 or Preventive Timer| Fire["S38garage_opener fire (UDP burst over wlan1)"]
+    Fire --> Arrival["wlan1 Low-Duty Arrival Monitor"]
+    S42 -->|Writes atomic JSON| TelemetryJSON["/run/gte_telemetry.json"]
     TelemetryJSON --> WebPortal["http://10.0.0.1 (Status & Car Tabs)"]
 ```
 
@@ -59,51 +58,35 @@ flowchart TD
 
 | Order | Init Script / Binary | Responsibility |
 | :--- | :--- | :--- |
-| `S36` | `S36usb_gadget` (`/usr/sbin/umtprd`) | Initializes USB ConfigFS gadgets (`default` MTP and `accessory` AOAP) and binds the default gadget immediately to prevent the car's MIB3 infotainment from cutting USB power after 20–30s. |
-| `S38` | `S38garage_opener` (`/usr/bin/garage_udp_send`) | Probes garage Wi-Fi availability at boot (fast-pathing the cached channel in `/persist/garage_wifi_cache`) and keeps the link up when in range. Called with `fire` by `gte_telemetryd` on Car `START`, and with `release` by `S43garage_gate` on hold timeout. |
-| `S39` | `S39hostapd_conf` | Powers `hci0` UP via `btmgmt`, normalizes cached BLE `AddressType`, and generates `/var/run/hostapd.conf` for the 5 GHz (`hw_mode=a`, `channel=36`, `VHT80`) or 2.4 GHz Android Auto access point. |
-| `S40` | `S40network` | Initializes loopback networking (`lo`); `wlan0` is deferred to `S43garage_gate` so garage holds never trigger a network init failure. |
+| `S36` | `S36usb_gadget` (`/usr/sbin/umtprd`) | Initializes USB ConfigFS gadgets (`default` MTP and `accessory` AOAP) and binds the default gadget immediately to prevent the car's MIB infotainment from cutting USB power before Android Auto connects. |
+| `S38` | `S38garage_opener` (`/usr/bin/garage_udp_send`) | Probes and stages the garage Wi-Fi asynchronously on dedicated USB Wi-Fi `wlan1` (`0s` boot delay). Triggered via `fire` on Car `START`, `preventive` timer, `manual` web button, or `arrival` monitor. |
+| `S39` | `S39hostapd_conf` | Powers `hci0` UP, normalizes cached BLE `AddressType`, and generates `/var/run/hostapd.conf` for the dedicated 5 GHz (`hw_mode=a`, `channel=36`) Android Auto access point on `wlan0`. |
+| `S40` | `S40network` | Brings up `lo` and `wlan0` (`10.0.0.1/24` + `hostapd` + `power_save off`) immediately at boot. |
 | `S41` | `S41bluetooth` | Loads Broadcom `hci_uart` firmware (`BCM4345C0.hcd`), auto-enables `hci0`, and starts `bluetoothd`. |
-| `S42` | `S42gte_telemetry` (`/usr/bin/gte_telemetryd`) | Supervises the BLE OBD-II & VW MQB UDS telemetry daemon and Car-`START` garage trigger monitor (launched early right after Bluetooth). |
-| `S43` | `S43garage_gate` | If the garage Wi-Fi was found at boot, blocks the rest of the boot with a slow `ACT` LED blink while `wlan0` stays associated with the garage AP until Car `START` sends the UDP trigger or `AAWG_GARAGE_HOLD_TIMEOUT_SEC` expires; then brings up the 5 GHz AP (with automatic 20 MHz fallback). |
-| `S80` | `S80dnsmasq` | Runs `dnsmasq` with `no-ping` for sub-100ms `DHCPOFFER` leases (`10.0.0.10` – `10.0.0.50`) and captive DNS aliases (`futedongle.local`, `dongle.local`). |
-| `S93` | `S93aawgd` (`/usr/bin/aawgd`) | Supervises the core Android Auto Wireless C++ daemon and embedded HTTP Web Portal (`0.0.0.0:80`). |
+| `S42` | `S42gte_telemetry` (`/usr/bin/gte_telemetryd`) | Supervises the BLE OBD-II & VW MQB UDS telemetry daemon and Car-`START` garage trigger monitor. |
+| `S80` | `S80dnsmasq` | Runs `dnsmasq` with `no-ping` and `no-resolv` for sub-100ms `DHCPOFFER` leases on `wlan0` and local `futedongle.lan` resolution (without spoofing internet connectivity checks). |
+| `S93` | `S93aawgd` (`/usr/bin/aawgd`) | Supervises the core Android Auto Wireless C++ daemon (`10.0.0.1:5288`). |
+| `S95` | `S95web_portal` (`/usr/bin/futedongle_web`) | Runs the local HTTP Web Control & Telemetry Portal (`http://10.0.0.1`). |
 
 ---
 
-## Smart Garage Door Opener (`S38garage_opener`)
+## Smart Garage Door Opener (`S38garage_opener` on `wlan1`)
 
 On Volkswagen MQB vehicles (such as the Passat B8 GTE), unlocking the car with the keyfob energizes the USB data port (`Klemme 30G`) **before** the driver enters the cabin or starts the car. Opening the garage door immediately at boot would trigger the door every time the user merely unlocks the car to grab something from the cabin.
 
-FuteDongle solves this by waiting for the **Car `START` button** and keeping every Android Auto radio off until the door has been triggered:
+### 1. Asynchronous Boot Probe (`S38garage_opener start`)
+`S00modules` loads onboard `brcmfmac` first (locking `wlan0` exclusively to the 5 GHz Android Auto AP), switches any ZeroCD USB adapter (`0bda:1a2b`), and loads the USB Wi-Fi driver (`rtw88_8821cu` / `mt7601u` / `rt2800usb`) as `wlan1`. `S38garage_opener` probes and stages the garage Wi-Fi asynchronously in the background on `wlan1` while `wlan0` brings up the 5 GHz Android Auto AP and Bluetooth immediately (`0s` boot delay both in the garage and away from home).
 
-### 1. Boot Probe (`S38garage_opener start`)
-- **Dual-Wi-Fi Fast Path (Dedicated USB Wi-Fi on `wlan1`, e.g. Cudy WU650 `RTL8811CU`):**
-  `S00modules` loads onboard `brcmfmac` first (locking `wlan0` to the 5 GHz Android Auto AP), switches any ZeroCD USB adapter (`0bda:1a2b`), and loads the USB Wi-Fi driver (`rtw88_8821cu` / `mt7601u` / `rt2800usb`) as `wlan1`. `S38garage_opener` probes and holds the garage Wi-Fi asynchronously on `wlan1` **without** setting `/var/run/garage_hold`, so `wlan0` brings up the 5 GHz Android Auto AP and Bluetooth immediately (`0s` boot delay both in the garage and away from home).
-- **Single-Wi-Fi Fallback (`wlan0` only, when no USB Wi-Fi stick is plugged in):**
-  Associates `wlan0` to `AAWG_GARAGE_WIFI_SSID` (hidden 2.4 GHz networks supported via `scan_ssid=1`), acquires a DHCP lease and caches the frequency, IP, gateway and target ARP entries in `/var/run/garage_env`.
-  - **Not in range**: tears down client mode and the boot continues normally (5 GHz AP, Bluetooth, `aawgd`).
-  - **In range**: keeps `wpa_supplicant` and the lease alive and creates `/var/run/garage_hold`.
+### 2. Departure Triggers (`fire` on Car `START` + Optional `preventive` Timer)
+- **Car `START` (`S38garage_opener fire`):** `gte_telemetryd` connects via BLE to the Vgate iCar Pro 2S. The moment the driver presses `START` (even in 100% electric `E-Mode` with `0 RPM`), Terminal 15 wakes the CAN gateway (`010C` returns `410Cxxxx` or `ATRV >= 13.55V`) and invokes `S38garage_opener fire`, sending a 6-packet staggered burst of DSCP `EF` UDP datagrams to **both** the configured target IP and the Subnet Broadcast address (`x.x.x.255`) over `wlan1`.
+- **Preventive Timer (`S38garage_opener preventive`):** When `AAWG_GARAGE_PREVENTIVE_OPEN=1`, a timer fires `AAWG_GARAGE_PREVENTIVE_OPEN_SEC` seconds (default `30s`) after `wlan1` joins the garage Wi-Fi, opening the door even if OBD telemetry is disabled or asleep. By default (`AAWG_GARAGE_PREVENTIVE_FORCE_RESEND=0`), it skips sending a duplicate pulse if Car `START` already opened the door (preventing toggle-relay doors from stopping/reversing); set `AAWG_GARAGE_PREVENTIVE_FORCE_RESEND=1` to force a second burst regardless.
+- **Timeout Disarm (`S38garage_opener release`):** If `AAWG_GARAGE_HOLD_TIMEOUT_SEC` elapses without `START` (and preventive open is disabled), `wlan1` disconnects cleanly without opening the door.
 
-### 2. Hold Gate (`S43garage_gate`)
-While `/var/run/garage_hold` exists, `S40network` skips `hostapd` and `S43garage_gate` blocks the rest of the boot: no Android Auto AP, no phone Bluetooth agent, no `aawgd`. Only `bluetoothd` and `gte_telemetryd` run, so the Vgate BLE link can detect the car start. The hold ends when:
-- Car `START` fires the door (see below), or
-- `AAWG_GARAGE_HOLD_TIMEOUT_SEC` elapses (the car was only unlocked): the hold is released **without** opening and the trigger is disarmed for this drive, or
-- `gte_telemetryd` is not running, so `START` cannot be detected.
-
-Afterwards the gate runs `ifup wlan0` and the 5 GHz AP comes up.
-
-### 3. Trigger (`S38garage_opener fire`)
-`gte_telemetryd` connects via BLE to the Vgate iCar Pro 2S. While the car is only unlocked (`Klemme 30G`), Terminal 15 is OFF (`010C` returns `NO DATA` and `ATRV` is at resting `~12.2V`). The moment the driver presses `START` (even in 100% electric `E-Mode` with `0 RPM`), Terminal 15 wakes the CAN gateway (`010C` returns `410Cxxxx` or `ATRV >= 13.5V` from the HV DC-DC converter) and `gte_telemetryd` invokes `/etc/init.d/S38garage_opener fire`, which:
-1. Creates `/var/run/garage_firing` so `gte_telemetryd` pauses BLE traffic on the shared `CYW43455` radio (if running on `wlan0`; bypassed if using dedicated `wlan1` USB Wi-Fi).
-2. Sends a 6-packet staggered burst of DSCP `EF` (`TOS 0xb8`, `SO_PRIORITY=6`, WMM `AC_VO`) UDP datagrams to **both** the configured target IP and the Subnet Broadcast address (`x.x.x.255`) via `/usr/bin/garage_udp_send`. Broadcast UDP bypasses Layer-2 ARP resolution completely, guaranteeing instant delivery even if the receiver changed its DHCP lease.
-3. In single-Wi-Fi mode, tears down client mode and removes the hold so `S43garage_gate` brings up Android Auto. In dual-Wi-Fi mode, Android Auto on `wlan0` was already running from second zero!
-
-### 4. Arrival Trigger (`S38garage_opener arrival-monitor`)
-When an external USB Wi-Fi dongle (such as the Cudy WU650 on `wlan1`) is connected and `AAWG_GARAGE_ARRIVAL_OPEN=1`:
-- Once the car leaves the home garage (SSID not detected for 20s), the background arrival watcher arms itself.
-- While driving home, `wlan1` periodically checks for `AAWG_GARAGE_WIFI_SSID` without causing any audio stutter or frame drops on Android Auto (which runs uninterrupted on 5 GHz `wlan0`).
-- The instant you pull up to the driveway, `wlan1` associates, fires the staggered UDP burst to open the garage door, marks the arrival as completed, and powers down `wlan1` until the next trip.
+### 3. Arrival Trigger (`run_usb_arrival_monitor` on `wlan1`)
+When `AAWG_GARAGE_ARRIVAL_OPEN=1`:
+- Once the car leaves the home garage (SSID not detected for 3 checks), the background arrival watcher arms itself.
+- While driving, `wlan1` performs a lightweight single-channel probe on the cached garage frequency every 8s (falling back to a full band scan only every ~48s) to keep 5V USB power draw minimal while Android Auto streams on 5 GHz `wlan0`.
+- Upon pulling up to the driveway, `wlan1` associates, fires the staggered UDP burst to open the garage door, marks the arrival as completed, and powers down `wlan1` until the next trip.
 
 ---
 
@@ -240,12 +223,16 @@ Configuration is loaded from `/etc/aawgd.conf`, overridden by `/boot/aawgd.conf`
 | `AAWG_GARAGE_UDP_HOST` | `192.168.1.50` | Target IP address of the garage door controller. |
 | `AAWG_GARAGE_UDP_PORT` | `9876` | Target UDP port of the garage door controller. |
 | `AAWG_GARAGE_UDP_PAYLOAD` | `'OPEN_GARAGE'` | ASCII payload transmitted in the DSCP `EF` UDP burst. |
-| `AAWG_GARAGE_TIMEOUT_SEC` | `8` | Maximum association timeout (seconds) before falling back to the 5 GHz Android Auto AP. |
-| `AAWG_GARAGE_HOLD_UNTIL_START` | `1` | `1` to hold Android Auto radios until Car `START` fires the door; `0` to start the 5 GHz Android Auto AP immediately at boot without holding or opening. |
-| `AAWG_GARAGE_HOLD_TIMEOUT_SEC` | `120` | Max wait for Car `START` during the hold; on expiry the trigger is disarmed and Android Auto starts. |
-| `AAWG_GARAGE_ARRIVAL_OPEN` | `1` | `1` enables automatic garage door opening on arrival when returning home with a dedicated USB Wi-Fi dongle (`wlan1`); `0` disables arrival trigger. |
-| `AAWG_ENABLE_OBD_TELEMETRY` | `1` | `1` enables full live telemetry and trip recording; `0` connects to the Vgate BLE only while in `garage_hold` to detect Car `START`, disconnecting immediately after opening. |
+| `AAWG_GARAGE_TIMEOUT_SEC` | `8` | Maximum association timeout (seconds) on `wlan1` at boot. |
+| `AAWG_GARAGE_HOLD_TIMEOUT_SEC` | `120` | Max seconds `wlan1` stays armed waiting for Car `START` before disarming without opening. |
+| `AAWG_GARAGE_ARRIVAL_OPEN` | `1` | `1` enables automatic garage door opening on arrival when returning home via `wlan1`; `0` disables arrival trigger. |
+| `AAWG_GARAGE_PREVENTIVE_OPEN` | `1` | `1` sends the door trigger `AAWG_GARAGE_PREVENTIVE_OPEN_SEC` seconds after joining the garage Wi-Fi on `wlan1`, independent of Car `START`; `0` opens on Car `START` only. |
+| `AAWG_GARAGE_PREVENTIVE_OPEN_SEC` | `30` | Delay in seconds (5–300) for the preventive trigger. |
+| `AAWG_GARAGE_PREVENTIVE_FORCE_RESEND` | `0` | `0` (safe default) only sends the preventive trigger if Car `START` has not opened the door yet; `1` forces a second burst even after `START` opened it. |
+| `AAWG_ENABLE_OBD_TELEMETRY` | `1` | `1` enables full live telemetry and trip recording; `0` connects to the Vgate BLE only while armed in the garage to detect Car `START`, disconnecting immediately after opening. |
 | `AAWG_OBD_BLE_MAC` | *(Auto-discover)* | Optional fixed BLE MAC address (e.g., `D2:E0:2F:8D:5C:7B`) for the Vgate iCar Pro 2S (`IOS-Vlink`) to skip BLE scanning on boot. |
+| `AAWG_OBD_MFSW_OK_GARAGE` | `1` | `1` fires the garage door UDP trigger whenever the steering wheel `"OK"` button is pressed while `wlan1` is connected to the garage Wi-Fi; `0` disables. |
+| `AAWG_OBD_MFSW_OK_SIG` | *(Auto-learned)* | Optional UDS signature override (`TX:RX:DID:BYTE:MASK:VAL` or `TX:RX:DID` hint); defaults to `/persist/mfsw_ok_signature.txt` calibrated via **Learn Wheel 'OK'** in `http://10.0.0.1`. |
 
 ---
 
@@ -272,7 +259,6 @@ Configuration is loaded from `/etc/aawgd.conf`, overridden by `/boot/aawgd.conf`
 
 ### Checking Live Telemetry, LED Status & Logs
 - **Raspberry Pi `ACT` LED Status Patterns**:
-  - **Slow blink (`1s ON / 1s OFF`)**: Holding in `garage_hold` waiting for the Car `START` button.
   - **Double-blink (`blink-blink ... pause`)**: Waiting or searching for a paired Android phone over Bluetooth.
   - **Solid ON**: Wireless Android Auto `TCP <-> USB` proxy actively forwarding.
 1. While your phone is connected to the `futedongle` Wi-Fi network (note: disable Mobile Data temporarily if your phone routes `10.0.0.1` over cellular, or browse to `http://10.0.0.1`), open the **Status**, **Car**, or **Logs** tab.

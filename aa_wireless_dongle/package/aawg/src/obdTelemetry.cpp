@@ -8,6 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -49,12 +53,14 @@ static constexpr const char* LAST_TRIP_JSON_TMP = "/persist/last_gte_trip.json.t
 static constexpr const char* LIFETIME_STATS_PATH = "/persist/gte_lifetime.txt";
 static constexpr const char* LIFETIME_STATS_TMP = "/persist/gte_lifetime.txt.tmp";
 static constexpr const char* PERSIST_OBD_MAC_PATH = "/persist/obd_ble_mac";
+static constexpr const char* PERSIST_MFSW_SIG_PATH = "/persist/mfsw_ok_signature.txt";
+static constexpr const char* PERSIST_MFSW_SIG_TMP = "/persist/mfsw_ok_signature.txt.tmp";
 static constexpr const char* RUN_OBD_MAC_PATH = "/var/run/obd_ble_mac";
+static constexpr const char* MFSW_LEARN_REQ_FLAG = "/var/run/mfsw_learn_request";
 static constexpr const char* GARAGE_IN_RANGE_FLAG = "/var/run/garage_in_range";
 static constexpr const char* GARAGE_OPENED_FLAG = "/var/run/garage_opened_once";
-static constexpr const char* GARAGE_FIRING_FLAG = "/var/run/garage_firing";
-static constexpr const char* GARAGE_HOLD_FLAG = "/var/run/garage_hold";
 static constexpr const char* GARAGE_PROBING_USB_FLAG = "/var/run/garage_probing_usb";
+static constexpr const char* GARAGE_IFACE_PATH = "/var/run/garage_iface";
 static constexpr const char* GARAGE_INIT_SCRIPT = "/etc/init.d/S38garage_opener";
 
 std::atomic<bool> g_shouldExit{false};
@@ -232,6 +238,13 @@ struct TelemetryState {
     double lifetimeIceKm{0.0};
     double lifetimeEvKwh{0.0};
     double lifetimeRegenKwh{0.0};
+    bool mfswOkConfigured{false};
+    std::string mfswOkSignature;
+    bool garageWifiConnected{false};
+    bool mfswOkPressed{false};
+    int mfswOkPressCount{0};
+    std::string mfswOkLastUtc;
+    std::string mfswLearnStatus{"IDLE"};
     std::string lastTripJson{"null"};
 };
 
@@ -399,6 +412,13 @@ void writeTelemetrySnapshot(const TelemetryState& st) {
     writeOptDouble("gps_lat", st.gpsLat, 6);
     writeOptDouble("gps_lon", st.gpsLon, 6);
     writeOptDouble("aux_12v_v", st.aux12vV, 2);
+    out << "  \"mfsw_ok_configured\": " << (st.mfswOkConfigured ? "true" : "false") << ",\n";
+    out << "  \"mfsw_ok_signature\": \"" << jsonEscape(st.mfswOkSignature) << "\",\n";
+    out << "  \"garage_wifi_connected\": " << (st.garageWifiConnected ? "true" : "false") << ",\n";
+    out << "  \"mfsw_ok_pressed\": " << (st.mfswOkPressed ? "true" : "false") << ",\n";
+    out << "  \"mfsw_ok_press_count\": " << st.mfswOkPressCount << ",\n";
+    out << "  \"mfsw_ok_last_utc\": \"" << jsonEscape(st.mfswOkLastUtc) << "\",\n";
+    out << "  \"mfsw_learn_status\": \"" << jsonEscape(st.mfswLearnStatus) << "\",\n";
     out << "  \"last_trip\": " << (st.lastTripJson.empty() ? "null" : st.lastTripJson) << "\n";
     out << "}\n";
 
@@ -442,13 +462,45 @@ bool isGarageOpenEnabled() {
     return (std::string(env) == "1");
 }
 
+bool isMfswOkGarageEnabled() {
+    const char* env = getenv("AAWG_OBD_MFSW_OK_GARAGE");
+    if (!env || env[0] == '\0') {
+        return true;
+    }
+    return (std::string(env) == "1");
+}
+
 bool shouldFireGarageOnObdStart() {
     if (access(GARAGE_OPENED_FLAG, F_OK) == 0 || access("/var/run/garage_disarmed", F_OK) == 0) {
         return false;
     }
-    return (access(GARAGE_HOLD_FLAG, F_OK) == 0) ||
-           (access(GARAGE_IN_RANGE_FLAG, F_OK) == 0) ||
+    return (access(GARAGE_IN_RANGE_FLAG, F_OK) == 0) ||
            (access(GARAGE_PROBING_USB_FLAG, F_OK) == 0);
+}
+
+// Fast (<20us) kernel check: returns true iff dedicated USB Wi-Fi (wlan1) is
+// currently associated to the garage Wi-Fi AP (carrier==1) AND holds an IPv4 lease.
+bool isGarageWifiConnected() {
+    std::string iface = readFirstLine(GARAGE_IFACE_PATH);
+    if (iface.empty()) {
+        iface = "wlan1";
+    }
+    if (iface == "wlan0") {
+        return false;
+    }
+    std::string carrier = readFirstLine("/sys/class/net/" + iface + "/carrier");
+    if (carrier != "1") {
+        return false;
+    }
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        return false;
+    }
+    struct ifreq ifr {};
+    strncpy(ifr.ifr_name, iface.c_str(), IFNAMSIZ - 1);
+    bool hasIp = (ioctl(sock, SIOCGIFADDR, &ifr) == 0);
+    close(sock);
+    return hasIp;
 }
 
 void fireGarageOpenerProcess() {
@@ -481,6 +533,36 @@ void fireGarageOpenerProcess() {
         }
         Logger::instance()->info("OBD Telemetry: Garage opener timed out after 16s; killing child pid %d\n", static_cast<int>(pid));
         kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+}
+
+void fireGarageManualAsync() {
+    if (access(GARAGE_INIT_SCRIPT, X_OK) != 0) {
+        Logger::instance()->info("OBD Telemetry: %s not executable, skipping MFSW OK garage trigger\n", GARAGE_INIT_SCRIPT);
+        return;
+    }
+
+    Logger::instance()->info("OBD Telemetry: Steering wheel OK pressed; launching '%s manual' asynchronously\n",
+                             GARAGE_INIT_SCRIPT);
+    pid_t pid = fork();
+    if (pid == 0) {
+        // Double-fork so the manual garage worker never leaves a zombie process
+        pid_t grandchild = fork();
+        if (grandchild == 0) {
+            int maxFd = static_cast<int>(sysconf(_SC_OPEN_MAX));
+            if (maxFd < 0 || maxFd > 1024) {
+                maxFd = 256;
+            }
+            for (int fd = 3; fd < maxFd; ++fd) {
+                close(fd);
+            }
+            execl(GARAGE_INIT_SCRIPT, GARAGE_INIT_SCRIPT, "manual", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        _exit(0);
+    } else if (pid > 0) {
+        int status = 0;
         waitpid(pid, &status, 0);
     }
 }
@@ -984,6 +1066,427 @@ std::string estimateDq400eGear(int speedKmh, int rpm) {
     return "D6";
 }
 
+struct MfswOkSignature {
+    std::string txHeader;  // e.g. "710"
+    std::string rxFilter;  // e.g. "77A"
+    std::string didHex;    // e.g. "1B35"
+    size_t byteIndex{0};
+    uint8_t bitMask{0xFF};
+    uint8_t pressedValue{0x01};
+};
+
+bool isHexToken(const std::string& s, size_t minLen, size_t maxLen) {
+    if (s.size() < minLen || s.size() > maxLen) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (!isxdigit(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string formatMfswOkSignature(const MfswOkSignature& sig) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s:%s:%s:%zu:%02X:%02X",
+             sig.txHeader.c_str(), sig.rxFilter.c_str(), sig.didHex.c_str(),
+             sig.byteIndex, sig.bitMask, sig.pressedValue);
+    return std::string(buf);
+}
+
+// Parses "TX:RX:DID:BYTE_IDX:MASK_HEX:VAL_HEX" (e.g. "710:77A:1B35:0:FF:07")
+std::optional<MfswOkSignature> parseMfswOkSignature(const std::string& raw) {
+    std::string s = toUpper(trim(raw));
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::vector<std::string> parts;
+    std::istringstream iss(s);
+    std::string item;
+    while (std::getline(iss, item, ':')) {
+        parts.push_back(trim(item));
+    }
+    if (parts.size() != 6) {
+        return std::nullopt;
+    }
+    if (!isHexToken(parts[0], 3, 3) || !isHexToken(parts[1], 3, 3) ||
+        !isHexToken(parts[2], 4, 4) || parts[3].empty() || parts[3].size() > 3 ||
+        !isHexToken(parts[4], 1, 2) || !isHexToken(parts[5], 1, 2)) {
+        return std::nullopt;
+    }
+    for (unsigned char c : parts[3]) {
+        if (!isdigit(c)) {
+            return std::nullopt;
+        }
+    }
+    MfswOkSignature sig;
+    sig.txHeader = parts[0];
+    sig.rxFilter = parts[1];
+    sig.didHex = parts[2];
+    sig.byteIndex = static_cast<size_t>(strtoul(parts[3].c_str(), nullptr, 10));
+    sig.bitMask = static_cast<uint8_t>(strtoul(parts[4].c_str(), nullptr, 16) & 0xFF);
+    sig.pressedValue = static_cast<uint8_t>(strtoul(parts[5].c_str(), nullptr, 16) & 0xFF);
+    if (sig.byteIndex > 64 || sig.bitMask == 0) {
+        return std::nullopt;
+    }
+    return sig;
+}
+
+// Optional 3-part hint "TX:RX:DID" so a user with OBDeleven/VCDS can pin the DID before learning
+bool parseMfswDidHint(const std::string& raw, std::string& txOut, std::string& rxOut, std::string& didOut) {
+    std::string s = toUpper(trim(raw));
+    std::vector<std::string> parts;
+    std::istringstream iss(s);
+    std::string item;
+    while (std::getline(iss, item, ':')) {
+        parts.push_back(trim(item));
+    }
+    if (parts.size() >= 3 && isHexToken(parts[0], 3, 3) &&
+        isHexToken(parts[1], 3, 3) && isHexToken(parts[2], 4, 4)) {
+        txOut = parts[0];
+        rxOut = parts[1];
+        didOut = parts[2];
+        return true;
+    }
+    return false;
+}
+
+std::optional<MfswOkSignature> loadActiveMfswOkSignature() {
+    if (const char* envSig = getenv("AAWG_OBD_MFSW_OK_SIG"); envSig && envSig[0] != '\0') {
+        if (auto parsed = parseMfswOkSignature(envSig)) {
+            return parsed;
+        }
+    }
+    std::string persisted = readFirstLine(PERSIST_MFSW_SIG_PATH);
+    return parseMfswOkSignature(persisted);
+}
+
+bool saveLearnedMfswOkSignature(const MfswOkSignature& sig) {
+    std::ofstream f(PERSIST_MFSW_SIG_TMP, std::ios::out | std::ios::trunc);
+    if (!f.is_open()) {
+        return false;
+    }
+    f << formatMfswOkSignature(sig) << "\n";
+    f.close();
+    if (rename(PERSIST_MFSW_SIG_TMP, PERSIST_MFSW_SIG_PATH) != 0) {
+        return false;
+    }
+    sync();
+    return true;
+}
+
+// Decodes single-frame and ISO-TP multi-frame ("00C 0:62XXXX... 1:...") UDS 0x22 responses
+std::optional<std::vector<uint8_t>> extractUdsDidBytes(const std::string& raw, const std::string& did4Hex) {
+    if (raw.empty() || raw.find("NO DATA") != std::string::npos ||
+        raw.find("ERROR") != std::string::npos || raw.find("STOPPED") != std::string::npos) {
+        return std::nullopt;
+    }
+
+    std::vector<std::string> tokens;
+    {
+        std::istringstream iss(raw);
+        std::string tok;
+        while (iss >> tok) {
+            tokens.push_back(toUpper(tok));
+        }
+    }
+    if (tokens.empty()) {
+        return std::nullopt;
+    }
+
+    size_t expectedTotalBytes = 0;
+    size_t startIdx = 0;
+    if (tokens.size() >= 2 && tokens[1].find(':') != std::string::npos && isHexToken(tokens[0], 3, 3)) {
+        expectedTotalBytes = static_cast<size_t>(strtoul(tokens[0].c_str(), nullptr, 16));
+        startIdx = 1;
+    }
+
+    std::string compact;
+    compact.reserve(raw.size());
+    for (size_t i = startIdx; i < tokens.size(); ++i) {
+        std::string t = tokens[i];
+        size_t colon = t.find(':');
+        if (colon != std::string::npos) {
+            t = t.substr(colon + 1);
+        }
+        for (unsigned char c : t) {
+            if (isxdigit(c)) {
+                compact.push_back(static_cast<char>(c));
+            }
+        }
+    }
+
+    const std::string prefix = "62" + toUpper(did4Hex);
+    size_t pos = compact.find(prefix);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+
+    std::string payloadHex = compact.substr(pos + prefix.size());
+    std::vector<uint8_t> bytes;
+    for (size_t i = 0; i + 2 <= payloadHex.size(); i += 2) {
+        char buf[3] = {payloadHex[i], payloadHex[i + 1], '\0'};
+        bytes.push_back(static_cast<uint8_t>(strtoul(buf, nullptr, 16)));
+    }
+    if (bytes.empty()) {
+        return std::nullopt;
+    }
+    if (expectedTotalBytes > 3 && bytes.size() > (expectedTotalBytes - 3)) {
+        bytes.resize(expectedTotalBytes - 3);
+    }
+    return bytes;
+}
+
+bool queryMfswOkPressedOnce(BleElmSession& elm, const MfswOkSignature& sig) {
+    elm.sendCommand("ATSH" + sig.txHeader, 350);
+    elm.sendCommand("ATCRA" + sig.rxFilter, 350);
+    std::string raw = elm.sendCommand("22" + sig.didHex, 450);
+    auto bytes = extractUdsDidBytes(raw, sig.didHex);
+    if (!bytes.has_value() || sig.byteIndex >= bytes->size()) {
+        return false;
+    }
+    return (((*bytes)[sig.byteIndex] & sig.bitMask) == sig.pressedValue);
+}
+
+// 3-step guided calibration wizard triggered by /var/run/mfsw_learn_request from http://10.0.0.1
+std::optional<MfswOkSignature> runMfswOkLearnSession(BleElmSession& elm, TelemetryState& state) {
+    unlink(MFSW_LEARN_REQ_FLAG);
+    Logger::instance()->info("OBD Telemetry: Starting guided Steering Wheel 'OK' button UDS learn session\n");
+
+    struct EcuModule {
+        const char* name;
+        const char* tx;
+        const char* rx;
+        std::vector<const char*> dids;
+    };
+
+    // VW MQB (Passat B8 GTE / Golf 7) MFSW & LIN steering-wheel button candidate DIDs across:
+    //  - 19 Gateway (J533: 710/77A — LIN master for J453 MFSW on most Passat B8 units)
+    //  - 16 Steering Column (J527: 716/780 & 70C/776 — EV_SMLSKLOMQB)
+    //  - 09 Central Electrics (J519 BCM: 70E/778 — LIN master on some MQB configs)
+    //  - 17 Instrument Cluster (J285: 714/77E — AID/FIS receives MFSW right-pad OK)
+    static const std::vector<EcuModule> kCatalog = {
+        {"19-Gateway", "710", "77A", {
+            "1B34", "1B35", "1B36", "1B37", "1B30", "1B31", "1B32", "1B33",
+            "2240", "2241", "2242", "22D0", "22D1", "0310", "0311", "0312",
+            "1400", "1401", "1402", "1410", "1411", "1412", "1413"
+        }},
+        {"16-SteeringCol", "716", "780", {
+            "0120", "0121", "0122", "0123", "0124", "0125", "012A", "012B",
+            "1100", "1101", "1102", "110A", "110B", "1801", "1802", "1803",
+            "2201", "2202", "2204", "2210", "2211", "4320", "4321", "4322"
+        }},
+        {"16-SteeringAlt", "70C", "776", {
+            "0120", "0121", "0122", "0123", "1100", "1101", "2201", "2202", "4320"
+        }},
+        {"09-CentElect", "70E", "778", {
+            "1410", "1411", "1412", "1413", "1414", "1415",
+            "2001", "2002", "2020", "2021", "3A00", "3A01", "3A02"
+        }},
+        {"17-Cluster", "714", "77E", {
+            "2220", "2221", "2222", "2224", "2225", "2228", "2229", "222A",
+            "0270", "0271", "0272"
+        }}
+    };
+
+    struct ActiveDidEntry {
+        std::string tx;
+        std::string rx;
+        std::string did;
+        std::vector<uint8_t> baseline;
+        std::vector<bool> noisy;
+    };
+
+    state.mfswLearnStatus = "STEP 1/3: HANDS OFF STEERING WHEEL (SCANNING ECUs & IDLE BASELINE)...";
+    writeTelemetrySnapshot(state);
+
+    // Speed up ELM327 NO DATA timeout (20 * 4ms = 80ms) while probing candidate DIDs
+    elm.sendCommand("ATST14", 350);
+
+    std::vector<ActiveDidEntry> readable;
+    std::string hintTx, hintRx, hintDid;
+    if (const char* envSig = getenv("AAWG_OBD_MFSW_OK_SIG"); envSig && parseMfswDidHint(envSig, hintTx, hintRx, hintDid)) {
+        elm.sendCommand("ATSH" + hintTx, 300);
+        elm.sendCommand("ATCRA" + hintRx, 300);
+        elm.sendCommand("1003", 300);
+        if (auto bytes = extractUdsDidBytes(elm.sendCommand("22" + hintDid, 400), hintDid)) {
+            readable.push_back({hintTx, hintRx, hintDid, *bytes, std::vector<bool>(bytes->size(), false)});
+        }
+    }
+
+    for (const auto& mod : kCatalog) {
+        if (g_shouldExit.load()) break;
+        elm.sendCommand(std::string("ATSH") + mod.tx, 300);
+        elm.sendCommand(std::string("ATCRA") + mod.rx, 300);
+        // Ping ECU with Extended Diagnostic Session (1003); any hex reply (5003 or 7F...) proves ECU is present
+        std::string ping = elm.sendCommand("1003", 260);
+        if (ping.empty() || ping.find("NO DATA") != std::string::npos) {
+            continue;
+        }
+        for (const char* did : mod.dids) {
+            if (g_shouldExit.load()) break;
+            std::string raw = elm.sendCommand(std::string("22") + did, 260);
+            if (auto bytes = extractUdsDidBytes(raw, did)) {
+                if (bytes->size() <= 32) {
+                    readable.push_back({mod.tx, mod.rx, did, *bytes, std::vector<bool>(bytes->size(), false)});
+                }
+            }
+        }
+    }
+
+    auto restoreBroadcastObd = [&]() {
+        elm.sendCommand("ATST32", 350);
+        elm.sendCommand("ATSH7DF", 350);
+        elm.sendCommand("ATAR", 350);
+    };
+
+    if (readable.empty()) {
+        restoreBroadcastObd();
+        state.mfswLearnStatus = "FAILED: NO MFSW UDS DIDs RESPONDED (TURN IGNITION ON & RETRY)";
+        writeTelemetrySnapshot(state);
+        Logger::instance()->info("OBD Telemetry: MFSW learn found 0 readable DIDs (check Ignition ON)\n");
+        return std::nullopt;
+    }
+
+    // Sample baseline 2 more times with hands off the wheel to mask out noisy/live bytes (counters, voltages)
+    for (int pass = 0; pass < 2 && !g_shouldExit.load(); ++pass) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::string curTx;
+        for (auto& entry : readable) {
+            if (entry.tx != curTx) {
+                elm.sendCommand("ATSH" + entry.tx, 250);
+                elm.sendCommand("ATCRA" + entry.rx, 250);
+                curTx = entry.tx;
+            }
+            if (auto bytes = extractUdsDidBytes(elm.sendCommand("22" + entry.did, 300), entry.did)) {
+                size_t lim = std::min(bytes->size(), entry.baseline.size());
+                for (size_t i = 0; i < lim; ++i) {
+                    if ((*bytes)[i] != entry.baseline[i]) {
+                        entry.noisy[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Logger::instance()->info("OBD Telemetry: MFSW learn tracking %zu readable UDS DIDs; waiting for user to hold 'OK'\n",
+                             readable.size());
+    state.mfswLearnStatus = "STEP 2/3: PRESS & HOLD 'OK' ON STEERING WHEEL NOW! (UP TO 10s)";
+    writeTelemetrySnapshot(state);
+
+    struct CandidateHit {
+        size_t entryIdx{0};
+        size_t byteIdx{0};
+        uint8_t idleVal{0};
+        uint8_t pressedVal{0};
+        int streak{0};
+    };
+    std::optional<CandidateHit> confirmedHit;
+
+    auto holdDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < holdDeadline && !g_shouldExit.load() && !confirmedHit.has_value()) {
+        std::string curTx;
+        for (size_t idx = 0; idx < readable.size(); ++idx) {
+            auto& entry = readable[idx];
+            if (entry.tx != curTx) {
+                elm.sendCommand("ATSH" + entry.tx, 250);
+                elm.sendCommand("ATCRA" + entry.rx, 250);
+                curTx = entry.tx;
+            }
+            auto bytes = extractUdsDidBytes(elm.sendCommand("22" + entry.did, 300), entry.did);
+            if (!bytes.has_value()) {
+                continue;
+            }
+            size_t lim = std::min(bytes->size(), entry.baseline.size());
+            for (size_t b = 0; b < lim; ++b) {
+                if (entry.noisy[b]) continue;
+                uint8_t v = (*bytes)[b];
+                if (v != entry.baseline[b]) {
+                    // Re-read this exact DID 180ms later to confirm the button is steadily held
+                    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+                    auto verifyBytes = extractUdsDidBytes(elm.sendCommand("22" + entry.did, 300), entry.did);
+                    if (verifyBytes.has_value() && b < verifyBytes->size() && (*verifyBytes)[b] == v) {
+                        confirmedHit = CandidateHit{idx, b, entry.baseline[b], v, 2};
+                        break;
+                    } else {
+                        // Transient/unrelated fluctuation -> mark noisy and keep scanning
+                        entry.noisy[b] = true;
+                    }
+                }
+            }
+            if (confirmedHit.has_value()) {
+                break;
+            }
+        }
+        if (!confirmedHit.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+    }
+
+    if (!confirmedHit.has_value()) {
+        restoreBroadcastObd();
+        state.mfswLearnStatus = "FAILED: NO CHANGE DETECTED WHILE HOLDING 'OK' (SET DID HINT OR RETRY)";
+        writeTelemetrySnapshot(state);
+        Logger::instance()->info("OBD Telemetry: MFSW learn timed out without detecting a button change\n");
+        return std::nullopt;
+    }
+
+    const auto& hitEntry = readable[confirmedHit->entryIdx];
+    state.mfswLearnStatus = "STEP 3/3: DETECTED! RELEASE 'OK' BUTTON NOW TO VERIFY...";
+    writeTelemetrySnapshot(state);
+
+    elm.sendCommand("ATSH" + hitEntry.tx, 250);
+    elm.sendCommand("ATCRA" + hitEntry.rx, 250);
+    bool returnedToIdle = false;
+    auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (std::chrono::steady_clock::now() < releaseDeadline && !g_shouldExit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto bytes = extractUdsDidBytes(elm.sendCommand("22" + hitEntry.did, 300), hitEntry.did);
+        if (bytes.has_value() && confirmedHit->byteIdx < bytes->size()) {
+            if ((*bytes)[confirmedHit->byteIdx] == confirmedHit->idleVal) {
+                returnedToIdle = true;
+                break;
+            }
+        }
+    }
+
+    restoreBroadcastObd();
+
+    if (!returnedToIdle) {
+        state.mfswLearnStatus = "FAILED: SIGNAL DID NOT RETURN TO IDLE ON RELEASE (RETRY)";
+        writeTelemetrySnapshot(state);
+        Logger::instance()->info("OBD Telemetry: Candidate %s:%s:%s[%zu] stayed latched after release; rejecting\n",
+                                 hitEntry.tx.c_str(), hitEntry.rx.c_str(), hitEntry.did.c_str(), confirmedHit->byteIdx);
+        return std::nullopt;
+    }
+
+    MfswOkSignature learned;
+    learned.txHeader = hitEntry.tx;
+    learned.rxFilter = hitEntry.rx;
+    learned.didHex = hitEntry.did;
+    learned.byteIndex = confirmedHit->byteIdx;
+    if (confirmedHit->idleVal == 0x00) {
+        // Keycode byte (e.g. 0x00 idle -> 0x07 OK): match full byte so other wheel keys never false-trigger
+        learned.bitMask = 0xFF;
+        learned.pressedValue = confirmedHit->pressedVal;
+    } else {
+        uint8_t diff = static_cast<uint8_t>(confirmedHit->idleVal ^ confirmedHit->pressedVal);
+        learned.bitMask = diff;
+        learned.pressedValue = static_cast<uint8_t>(confirmedHit->pressedVal & diff);
+    }
+
+    saveLearnedMfswOkSignature(learned);
+    std::string sigStr = formatMfswOkSignature(learned);
+    state.mfswOkConfigured = true;
+    state.mfswOkSignature = sigStr;
+    state.mfswLearnStatus = "LEARNED OK: " + sigStr;
+    writeTelemetrySnapshot(state);
+    Logger::instance()->info("OBD Telemetry: Successfully learned & persisted MFSW 'OK' button signature: %s\n",
+                             sigStr.c_str());
+    return learned;
+}
+
 } // namespace
 
 int main() {
@@ -995,19 +1498,27 @@ int main() {
 
     const bool telemetryEnabled = isObdTelemetryEnabled();
     const bool garageEnabled = isGarageOpenEnabled();
+    const bool mfswOkGarageEnabled = garageEnabled && isMfswOkGarageEnabled();
+    const bool keepLiveObdSession = telemetryEnabled || mfswOkGarageEnabled;
 
-    if (!telemetryEnabled && !garageEnabled) {
+    if (!keepLiveObdSession && !garageEnabled) {
         Logger::instance()->info("OBD Telemetry: Both telemetry and garage opener disabled; exiting.\n");
         return 0;
     }
 
-    if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
-        Logger::instance()->info("OBD Telemetry: Live telemetry disabled (AAWG_ENABLE_OBD_TELEMETRY=0) and garage trigger not armed; exiting immediately.\n");
+    if (!keepLiveObdSession && !shouldFireGarageOnObdStart()) {
+        Logger::instance()->info("OBD Telemetry: Live telemetry & MFSW OK disabled and garage trigger not armed; exiting immediately.\n");
         return 0;
     }
 
     TelemetryState state;
     state.adapterMac = getConfiguredObdMac();
+    std::optional<MfswOkSignature> mfswSig = loadActiveMfswOkSignature();
+    if (mfswSig.has_value()) {
+        state.mfswOkConfigured = true;
+        state.mfswOkSignature = formatMfswOkSignature(*mfswSig);
+        state.mfswLearnStatus = "READY (" + state.mfswOkSignature + ")";
+    }
     loadLifetimeStats(state);
     std::string savedLastTrip = readFirstLine(LAST_TRIP_JSON_PATH);
     if (!savedLastTrip.empty() && savedLastTrip.front() == '{') {
@@ -1023,15 +1534,14 @@ int main() {
     auto getManagedObjects = rootObj->create_method<DBus::ManagedObjects(void)>(
         INTERFACE_OBJECT_MANAGER, "GetManagedObjects");
 
-    // While S43garage_gate holds the boot (wlan0 mode), aawgd is not running yet: start immediately.
-    // In dual-Wi-Fi mode (wlan1 armed in garage), give aawgd a 3s head-start to accept the phone
+    // In the garage (wlan1 armed/probing), give aawgd a 3s head-start to accept the phone
     // and then connect to Vgate BLE right away so Car START opens the door immediately.
     // Outside the garage, yield hci0 for up to 15s (or until Android Auto TCP :5288 is established).
     for (int i = 0; i < 30 && !g_shouldExit.load(); ++i) {
-        if (isTcpPortEstablished(5288) || access(GARAGE_HOLD_FLAG, F_OK) == 0) {
+        if (isTcpPortEstablished(5288) || access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
             break;
         }
-        if (i >= 6 && access(GARAGE_IN_RANGE_FLAG, F_OK) == 0) {
+        if (i >= 6 && shouldFireGarageOnObdStart()) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1039,17 +1549,43 @@ int main() {
 
     bool forceBleRefreshScan = false;
     int asleepScanCount = 0;
+    auto aaDisconnectedSince = std::chrono::steady_clock::now();
+    bool wasAaConnected = isTcpPortEstablished(5288);
 
     while (!g_shouldExit.load()) {
-        if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
-            Logger::instance()->info("OBD Telemetry: Live telemetry disabled and garage trigger is no longer active; exiting daemon.\n");
+        if (!keepLiveObdSession && !shouldFireGarageOnObdStart() && access(MFSW_LEARN_REQ_FLAG, F_OK) != 0) {
+            Logger::instance()->info("OBD Telemetry: Live telemetry & MFSW OK disabled and garage trigger is no longer active; exiting daemon.\n");
             break;
         }
 
-        // Do not contend with 2.4 GHz Wi-Fi while S38garage_opener fire is running
-        if (access(GARAGE_FIRING_FLAG, F_OK) == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            continue;
+        // Yield hci0 for 25s whenever Android Auto (:5288) is disconnected outside the
+        // garage-start window so aawgd can page/advertise to reconnect the phone cleanly
+        // without BLE StartDiscovery / GATT contention on the shared CYW43455 radio.
+        const bool aaConnectedNow = isTcpPortEstablished(5288);
+        if (aaConnectedNow) {
+            wasAaConnected = true;
+        } else if (wasAaConnected) {
+            wasAaConnected = false;
+            aaDisconnectedSince = std::chrono::steady_clock::now();
+        }
+        const bool inGarageWifiWindow = shouldFireGarageOnObdStart() ||
+                                        (mfswOkGarageEnabled && mfswSig.has_value() && isGarageWifiConnected());
+        if (!aaConnectedNow && !inGarageWifiWindow && access(MFSW_LEARN_REQ_FLAG, F_OK) != 0) {
+            auto sinceDrop = std::chrono::steady_clock::now() - aaDisconnectedSince;
+            if (sinceDrop < std::chrono::seconds(25)) {
+                state.adapterConnected = false;
+                state.driveMode = "YIELDING BT FOR ANDROID AUTO...";
+                writeTelemetrySnapshot(state);
+                for (int w = 0; w < 10 && !g_shouldExit.load(); ++w) {
+                    if (isTcpPortEstablished(5288) || shouldFireGarageOnObdStart() ||
+                        (mfswOkGarageEnabled && mfswSig.has_value() && isGarageWifiConnected()) ||
+                        access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                }
+                continue;
+            }
         }
 
         std::string configuredMac = getConfiguredObdMac();
@@ -1118,9 +1654,6 @@ int main() {
                 (*startDiscovery)();
 
                 for (int tick = 0; tick < maxTicks && !g_shouldExit.load(); ++tick) {
-                    if (access(GARAGE_FIRING_FLAG, F_OK) == 0) {
-                        break;
-                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     objects = (*getManagedObjects)();
                     obdDev = findObdBleDeviceInObjects(objects, configuredMac);
@@ -1248,13 +1781,50 @@ int main() {
         uint64_t totalActiveSamples = 0;
         auto lastSampleTime = std::chrono::steady_clock::now();
         auto tripStartTime = std::chrono::steady_clock::now();
+        auto lastMfswGarageTriggerTime = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+        bool mfswLatchedPressed = false;
+
+        auto pollMfswOk = [&](bool restore7dfAfter) {
+            state.garageWifiConnected = isGarageWifiConnected();
+            if (!mfswSig.has_value() || !state.garageWifiConnected) {
+                state.mfswOkPressed = false;
+                mfswLatchedPressed = false;
+                return;
+            }
+            bool pressed = queryMfswOkPressedOnce(elm, *mfswSig);
+            if (pressed && !mfswLatchedPressed) {
+                // Quick 100ms confirmation read (~0.25s normal press; avoids single-frame glitches without needing a long hold)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                pressed = queryMfswOkPressedOnce(elm, *mfswSig);
+            }
+            if (restore7dfAfter) {
+                elm.sendCommand("ATSH7DF", 350);
+                elm.sendCommand("ATAR", 350);
+            }
+            state.mfswOkPressed = pressed;
+            if (pressed && !mfswLatchedPressed) {
+                mfswLatchedPressed = true;
+                ++state.mfswOkPressCount;
+                state.mfswOkLastUtc = currentUtcIso8601();
+                Logger::instance()->info("OBD Telemetry: Steering wheel 'OK' press #%d detected while connected to garage Wi-Fi (%s)\n",
+                                         state.mfswOkPressCount, state.mfswOkSignature.c_str());
+                writeTelemetrySnapshot(state);
+
+                if (mfswOkGarageEnabled) {
+                    auto nowSteady = std::chrono::steady_clock::now();
+                    if (nowSteady - lastMfswGarageTriggerTime >= std::chrono::seconds(8)) {
+                        lastMfswGarageTriggerTime = nowSteady;
+                        fireGarageManualAsync();
+                    } else {
+                        Logger::instance()->info("OBD Telemetry: Ignoring MFSW OK garage trigger (8s cooldown active)\n");
+                    }
+                }
+            } else if (!pressed) {
+                mfswLatchedPressed = false;
+            }
+        };
 
         while (!g_shouldExit.load()) {
-            if (access(GARAGE_FIRING_FLAG, F_OK) == 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                continue;
-            }
-
             try {
                 if (devConnected && !devConnected->value()) {
                     Logger::instance()->info("OBD Telemetry: BLE link disconnected\n");
@@ -1262,6 +1832,16 @@ int main() {
                 }
             } catch (...) {
                 break;
+            }
+
+            if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
+                if (auto learned = runMfswOkLearnSession(elm, state)) {
+                    mfswSig = learned;
+                } else {
+                    mfswSig = loadActiveMfswOkSignature();
+                    state.mfswOkConfigured = mfswSig.has_value();
+                    state.mfswOkSignature = mfswSig.has_value() ? formatMfswOkSignature(*mfswSig) : "";
+                }
             }
 
             // 1. Poll 12V bus voltage (ATRV)
@@ -1317,18 +1897,18 @@ int main() {
                 // Pause BLE traffic while S38garage_opener fire uses the shared 2.4 GHz radio
                 fireGarageOpenerProcess();
 
-                if (!telemetryEnabled) {
+                if (!keepLiveObdSession) {
                     Logger::instance()->info(
-                        "OBD Telemetry: Garage door opened and live telemetry is disabled (AAWG_ENABLE_OBD_TELEMETRY=0); disconnecting BLE and exiting daemon.\n");
+                        "OBD Telemetry: Garage door opened and live telemetry/MFSW is disabled; disconnecting BLE and exiting daemon.\n");
                     elm.sendCommand("ATLP", 400);
                     elm.closeSession();
                     try { (*devDisconnect)(); } catch (...) {}
                     g_shouldExit.store(true);
                     break;
                 }
-            } else if (!telemetryEnabled && !shouldFireGarageOnObdStart()) {
+            } else if (!keepLiveObdSession && !shouldFireGarageOnObdStart() && access(MFSW_LEARN_REQ_FLAG, F_OK) != 0) {
                 Logger::instance()->info(
-                    "OBD Telemetry: Garage trigger disarmed and live telemetry is disabled (AAWG_ENABLE_OBD_TELEMETRY=0); disconnecting BLE and exiting daemon.\n");
+                    "OBD Telemetry: Garage trigger disarmed and live telemetry/MFSW is disabled; disconnecting BLE and exiting daemon.\n");
                 elm.sendCommand("ATLP", 400);
                 elm.closeSession();
                 try { (*devDisconnect)(); } catch (...) {}
@@ -1663,6 +2243,12 @@ int main() {
                         saveLifetimeStats(state);
                     }
 
+                    // Mid-cycle MFSW 'OK' button check ONLY while wlan1 is connected to garage Wi-Fi
+                    state.garageWifiConnected = isGarageWifiConnected();
+                    if (mfswSig.has_value() && state.garageWifiConnected) {
+                        pollMfswOk(false);
+                    }
+
                     // Query Passat GTE Hybrid Battery Management (J840 / BMC: TX 7E5, RX 7ED)
                     elm.sendCommand("ATSH7E5", 500);
                     elm.sendCommand("ATCRA7ED", 500);
@@ -1805,10 +2391,35 @@ int main() {
                 }
 
                 ++cycleCount;
+                state.garageWifiConnected = isGarageWifiConnected();
                 writeTelemetrySnapshot(state);
-                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                const bool aaActive = isTcpPortEstablished(5288);
+                const int totalPauseMs = aaActive ? 1500 : 3500;
+                if (mfswSig.has_value() && state.garageWifiConnected) {
+                    // Rapid ~250ms steering wheel 'OK' sampling while connected to garage Wi-Fi
+                    const int slices = aaActive ? 5 : 8;
+                    for (int slice = 0; slice < slices && !g_shouldExit.load(); ++slice) {
+                        if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0 || !isGarageWifiConnected()) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+                        pollMfswOk(true);
+                    }
+                } else {
+                    state.mfswOkPressed = false;
+                    for (int elapsed = 0; elapsed < totalPauseMs && !g_shouldExit.load(); elapsed += 250) {
+                        if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(250, totalPauseMs - elapsed)));
+                    }
+                }
             } else {
                 state.speedKmh = 0;
+                state.garageWifiConnected = isGarageWifiConnected();
+                if (!state.garageWifiConnected) {
+                    state.mfswOkPressed = false;
+                }
                 state.driveMode = shouldFireGarageOnObdStart()
                     ? "ARMED (PRESS CAR START)"
                     : "STANDBY (IGN OFF)";
@@ -1833,15 +2444,18 @@ int main() {
                         wasIgnitionOnThisSession = false;
                         consecutiveNoDataAfterRun = 0;
                         for (int s = 0; s < 20 && !g_shouldExit.load(); ++s) {
+                            if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
+                                break;
+                            }
                             std::this_thread::sleep_for(std::chrono::seconds(1));
                         }
                         break;
                     }
                 }
 
-                if (!telemetryEnabled && access(GARAGE_HOLD_FLAG, F_OK) != 0) {
+                if (!keepLiveObdSession && !shouldFireGarageOnObdStart() && access(MFSW_LEARN_REQ_FLAG, F_OK) != 0) {
                     Logger::instance()->info(
-                        "OBD Telemetry: Garage hold is no longer active and live telemetry is disabled; disconnecting BLE and exiting daemon.\n");
+                        "OBD Telemetry: Garage trigger is no longer active and live telemetry/MFSW is disabled; disconnecting BLE and exiting daemon.\n");
                     elm.sendCommand("ATLP", 400);
                     elm.closeSession();
                     try { (*devDisconnect)(); } catch (...) {}
@@ -1849,10 +2463,26 @@ int main() {
                     break;
                 }
 
-                // When waiting in the garage for the driver to press START, poll every 1s
-                // for instant garage door response; otherwise poll every 2.5s.
+                // While connected to garage Wi-Fi even before START (Klemme 30G / door open),
+                // sample MFSW 'OK' every ~250ms so pressing OK opens the door before START too!
                 int waitMs = shouldFireGarageOnObdStart() ? 900 : 2500;
-                std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+                if (mfswSig.has_value() && state.garageWifiConnected) {
+                    const int slices = shouldFireGarageOnObdStart() ? 3 : 6;
+                    for (int slice = 0; slice < slices && !g_shouldExit.load(); ++slice) {
+                        if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0 || !isGarageWifiConnected()) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+                        pollMfswOk(true);
+                    }
+                } else {
+                    for (int elapsed = 0; elapsed < waitMs && !g_shouldExit.load(); elapsed += 250) {
+                        if (access(MFSW_LEARN_REQ_FLAG, F_OK) == 0) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(250, waitMs - elapsed)));
+                    }
+                }
             }
         }
     }

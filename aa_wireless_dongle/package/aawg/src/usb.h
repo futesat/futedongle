@@ -19,5 +19,6 @@ private:
     void enableGadget(std::string name);
     void disableGadget(std::string name);
 
+    std::chrono::steady_clock::time_point m_lastDisableTime{};
     static std::string s_udcName; 
 };

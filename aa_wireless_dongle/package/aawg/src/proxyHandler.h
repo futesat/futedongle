@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@ private:
     void handleClient(int server_fd);
     void forward(ProxyDirection direction, std::atomic<bool>& should_exit);
     void stopForwarding(std::atomic<bool>& should_exit);
+    bool abortIfStale(int64_t staleThresholdMs);
 
     ssize_t readFully(int fd, unsigned char *buf, size_t nbyte, const std::atomic<bool>* should_exit = nullptr);
     ssize_t writeFully(int fd, const unsigned char *buf, size_t nbyte, const std::atomic<bool>* should_exit = nullptr);
@@ -38,6 +40,8 @@ private:
     std::optional<std::thread> m_usb_tcp_thread = std::nullopt;
     std::optional<std::thread> m_tcp_usb_thread = std::nullopt;
 
+    std::atomic<bool> m_should_exit{false};
+    std::atomic<int64_t> m_lastTcpRxMs{0};
     std::atomic<bool> m_log_communication = false;
     std::mutex m_exit_mutex;
     std::condition_variable m_exit_cv;

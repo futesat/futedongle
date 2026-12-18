@@ -83,6 +83,7 @@ void UsbManager::switchToAccessoryGadget() {
 void UsbManager::disableGadget() {
     disableGadget(defaultGadgetName);
     disableGadget(accessoryGadgetName);
+    m_lastDisableTime = std::chrono::steady_clock::now();
 
     Logger::instance()->info("USB Manager: Disabled all USB gadgets\n");
 }
@@ -125,7 +126,13 @@ bool UsbManager::enableDefaultAndWaitForAccessory(std::chrono::milliseconds time
         std::string state;
         if (stateFile.is_open() && std::getline(stateFile, state) && state != "not attached") {
             disableGadget();
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        } else if (m_lastDisableTime.time_since_epoch().count() > 0) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - m_lastDisableTime);
+            if (elapsed < std::chrono::milliseconds(600)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(600) - elapsed);
+            }
         }
     }
 

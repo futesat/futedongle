@@ -463,6 +463,7 @@
         <h2>Quick Actions</h2>
         <div class="actions">
           <button class="btn ok" onclick="runAction('open_garage_now')">Open Garage Door</button>
+          <button class="btn" onclick="startMfswLearn()">Learn Wheel 'OK'</button>
           <button class="btn" onclick="runAction('restart_aawgd')">Restart AAWG</button>
           <button class="btn secondary" onclick="runAction('capture_snapshot_now')">Snapshot to SD</button>
           <button class="btn secondary" onclick="runAction('clear_bt_pairings')">Clear BT Pairings</button>
@@ -503,6 +504,14 @@
             <div class="label">Odometer / Fault Codes</div>
             <div class="value" id="gte-odo-dtc">-</div>
           </div>
+          <div class="metric">
+            <div class="label">Steering Wheel 'OK' Trigger</div>
+            <div class="value" id="gte-mfsw-ok">Not calibrated</div>
+          </div>
+        </div>
+        <div class="actions" style="margin-top:12px;">
+          <button class="btn" onclick="startMfswLearn()">Learn Wheel 'OK'</button>
+          <button class="btn secondary" onclick="runAction('clear_mfsw_ok')">Clear 'OK' Signature</button>
         </div>
       </div>
 
@@ -761,19 +770,12 @@
           </div>
           <div class="form-row">
             <label>Garage Wi-Fi Association Timeout Seconds (AAWG_GARAGE_TIMEOUT_SEC)</label>
-            <small>Aborts immediately to start Android Auto AP if out of garage Wi-Fi range (2–15s).</small>
+            <small>Maximum time to associate to garage Wi-Fi on wlan1 at boot (2–15s).</small>
             <input type="number" name="AAWG_GARAGE_TIMEOUT_SEC" id="cfg-garage-timeout" min="2" max="15" required>
           </div>
           <div class="form-row">
-            <label>Hold Radios Until Car START (AAWG_GARAGE_HOLD_UNTIL_START)</label>
-            <select name="AAWG_GARAGE_HOLD_UNTIL_START" id="cfg-garage-hold">
-              <option value="1">1 — Hold radios until Car START button is pressed (Recommended)</option>
-              <option value="0">0 — Start Android Auto AP immediately at boot (Skip hold/open)</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <label>Garage Hold Timeout Seconds (AAWG_GARAGE_HOLD_TIMEOUT_SEC)</label>
-            <small>Maximum seconds to wait for Car START before releasing hold without opening (10–600s).</small>
+            <label>Car START Armed Window Seconds (AAWG_GARAGE_HOLD_TIMEOUT_SEC)</label>
+            <small>Maximum seconds wlan1 stays armed waiting for Car START before disarming without opening (10–600s).</small>
             <input type="number" name="AAWG_GARAGE_HOLD_TIMEOUT_SEC" id="cfg-garage-hold-timeout" min="10" max="600" required>
           </div>
           <div class="form-row">
@@ -782,6 +784,27 @@
             <select name="AAWG_GARAGE_ARRIVAL_OPEN" id="cfg-garage-arrival">
               <option value="1">1 — Enabled (Open on return home via wlan1)</option>
               <option value="0">0 — Disabled (Departure only)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Preventive Open (AAWG_GARAGE_PREVENTIVE_OPEN)</label>
+            <small>Triggers the garage door N seconds after joining the garage Wi-Fi on wlan1, independent of Car START.</small>
+            <select name="AAWG_GARAGE_PREVENTIVE_OPEN" id="cfg-garage-preventive">
+              <option value="1">1 — Enabled</option>
+              <option value="0">0 — Disabled (Car START only)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Preventive Open Delay Seconds (AAWG_GARAGE_PREVENTIVE_OPEN_SEC)</label>
+            <small>Seconds after joining the garage Wi-Fi on wlan1 (5–300s).</small>
+            <input type="number" name="AAWG_GARAGE_PREVENTIVE_OPEN_SEC" id="cfg-garage-preventive-sec" min="5" max="300" required>
+          </div>
+          <div class="form-row">
+            <label>Preventive Force Resend After START (AAWG_GARAGE_PREVENTIVE_FORCE_RESEND)</label>
+            <small>0 (Safe default): only opens at N seconds if Car START has not opened it yet. 1: sends a second trigger even if START already opened it.</small>
+            <select name="AAWG_GARAGE_PREVENTIVE_FORCE_RESEND" id="cfg-garage-preventive-resend">
+              <option value="0">0 — Safe (Only if Car START has not opened yet)</option>
+              <option value="1">1 — Force Resend Always</option>
             </select>
           </div>
 
@@ -799,6 +822,19 @@
             <label>OBD-II BLE Adapter MAC (AAWG_OBD_BLE_MAC)</label>
             <small>Leave empty to auto-discover Vgate iCar Pro 2S ("IOS-Vlink") and cache in /persist/obd_ble_mac.</small>
             <input type="text" name="AAWG_OBD_BLE_MAC" id="cfg-obdmac" placeholder="Auto-discover (IOS-Vlink)" maxlength="17">
+          </div>
+          <div class="form-row">
+            <label>Steering Wheel 'OK' Garage Trigger (AAWG_OBD_MFSW_OK_GARAGE)</label>
+            <small>When wlan1 is connected to the garage Wi-Fi, pressing 'OK' on the steering wheel triggers the garage door immediately.</small>
+            <select name="AAWG_OBD_MFSW_OK_GARAGE" id="cfg-mfsw-garage">
+              <option value="1">1 — Enabled (Active while connected to garage Wi-Fi)</option>
+              <option value="0">0 — Disabled</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Steering Wheel 'OK' UDS Signature Override (AAWG_OBD_MFSW_OK_SIG)</label>
+            <small>Leave empty to use auto-learned signature (/persist/mfsw_ok_signature.txt), or specify TX:RX:DID:BYTE:MASK:VAL (or TX:RX:DID hint).</small>
+            <input type="text" name="AAWG_OBD_MFSW_OK_SIG" id="cfg-mfsw-sig" placeholder="Auto-learned via 'Learn Wheel OK'" maxlength="40">
           </div>
           <button type="submit" class="btn" style="width:100%;margin-top:6px;">Save to /boot/aawgd.conf</button>
         </form>
@@ -894,7 +930,7 @@
               ? '<span class="badge ok">' + pairedCount + ' Paired (' + escHtml(btAlias) + ')</span>'
               : (d.bt_pairable
                   ? '<span class="badge err">0 Paired • Pair to ' + escHtml(btAlias) + '</span>'
-                  : '<span class="badge warn">0 Paired (Held)</span>'));
+                  : '<span class="badge warn">0 Paired (Idle)</span>'));
         document.getElementById('st-aawgd').innerHTML = d.aawgd_running
           ? '<span class="badge ok">Running</span>'
           : '<span class="badge err">Stopped</span>';
@@ -907,7 +943,7 @@
               ? '<span class="badge ok">Opened on Departure' + gIf + '</span>'
               : (d.garage_armed_arrival
                   ? '<span class="badge ok">Armed for Arrival' + gIf + '</span>'
-                  : ((d.garage_hold_active || d.garage_in_range)
+                  : (d.garage_in_range
                       ? '<span class="badge warn">Armed' + gIf + ' (Wait START)</span>'
                       : (d.garage_probing
                           ? '<span class="badge warn">Scanning' + gIf + '...</span>'
@@ -969,7 +1005,7 @@
             (g.speed_kmh ?? 0) + ' km/h (Max ' + (g.trip_max_speed_kmh ?? 0) + ')';
           document.getElementById('gte-garage').innerHTML = (g.garage_triggered_by_obd || d.garage_opened_once)
             ? '<span class="badge ok">Fired on START</span>'
-            : ((d.garage_hold_active || d.garage_in_range)
+            : (d.garage_in_range
                 ? '<span class="badge warn">Armed (Press START)</span>'
                 : (d.garage_disarmed
                     ? '<span class="badge">Disarmed (Timeout)</span>'
@@ -979,6 +1015,21 @@
             ? '<span class="badge err">MIL (' + (g.dtc_count ?? 0) + ' DTC)</span>'
             : '<span class="badge ok">0 DTC</span>';
           document.getElementById('gte-odo-dtc').innerHTML = odoStr + ' • ' + dtcBadge;
+
+          const learnSt = g.mfsw_learn_status || 'IDLE';
+          if (learnSt.indexOf('STEP ') === 0) {
+            document.getElementById('gte-mfsw-ok').innerHTML = '<span class="badge warn">' + escHtml(learnSt) + '</span>';
+          } else if (learnSt.indexOf('FAILED') === 0) {
+            document.getElementById('gte-mfsw-ok').innerHTML = '<span class="badge err">' + escHtml(learnSt) + '</span>';
+          } else if (g.mfsw_ok_configured) {
+            const wifiArm = g.garage_wifi_connected ? 'Armed on Wi-Fi' : 'Standby (Away)';
+            const pressInfo = g.mfsw_ok_pressed ? 'PRESSED!' : ('Hits: ' + (g.mfsw_ok_press_count ?? 0));
+            const cls = g.mfsw_ok_pressed ? 'ok' : (g.garage_wifi_connected ? 'ok' : '');
+            document.getElementById('gte-mfsw-ok').innerHTML =
+              '<span class="badge ' + cls + '">' + escHtml(wifiArm + ' • ' + pressInfo) + '</span>';
+          } else {
+            document.getElementById('gte-mfsw-ok').innerHTML = '<span class="badge warn">Tap Learn Wheel OK</span>';
+          }
 
           document.getElementById('gte-soc').textContent =
             (g.hv_soc_display_pct ?? '-') + '% / ' + (g.hv_soc_gross_pct ?? '-') + '%';
@@ -1144,12 +1195,16 @@
         document.getElementById('cfg-garage-host').value = c.AAWG_GARAGE_UDP_HOST ?? '192.168.1.50';
         document.getElementById('cfg-garage-port').value = c.AAWG_GARAGE_UDP_PORT ?? '9876';
         document.getElementById('cfg-garage-payload').value = c.AAWG_GARAGE_UDP_PAYLOAD ?? 'OPEN_GARAGE';
-        document.getElementById('cfg-garage-timeout').value = c.AAWG_GARAGE_TIMEOUT_SEC ?? '5';
-        document.getElementById('cfg-garage-hold').value = c.AAWG_GARAGE_HOLD_UNTIL_START ?? '1';
+        document.getElementById('cfg-garage-timeout').value = c.AAWG_GARAGE_TIMEOUT_SEC ?? '8';
         document.getElementById('cfg-garage-hold-timeout').value = c.AAWG_GARAGE_HOLD_TIMEOUT_SEC ?? '120';
         document.getElementById('cfg-garage-arrival').value = c.AAWG_GARAGE_ARRIVAL_OPEN ?? '1';
+        document.getElementById('cfg-garage-preventive').value = c.AAWG_GARAGE_PREVENTIVE_OPEN ?? '1';
+        document.getElementById('cfg-garage-preventive-sec').value = c.AAWG_GARAGE_PREVENTIVE_OPEN_SEC ?? '30';
+        document.getElementById('cfg-garage-preventive-resend').value = c.AAWG_GARAGE_PREVENTIVE_FORCE_RESEND ?? '0';
         document.getElementById('cfg-obd').value = c.AAWG_ENABLE_OBD_TELEMETRY ?? '1';
         document.getElementById('cfg-obdmac').value = c.AAWG_OBD_BLE_MAC ?? '';
+        document.getElementById('cfg-mfsw-garage').value = c.AAWG_OBD_MFSW_OK_GARAGE ?? '1';
+        document.getElementById('cfg-mfsw-sig').value = c.AAWG_OBD_MFSW_OK_SIG ?? '';
       } catch (e) {
         showToast('Failed to load configuration');
       }
@@ -1184,6 +1239,17 @@
       } catch (e) {
         showToast('Action triggered');
       }
+    }
+
+    function startMfswLearn() {
+      runAction('learn_mfsw_ok');
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+      const gteTab = document.getElementById('tab-gte');
+      if (gteTab) gteTab.classList.add('active');
+      const navBtns = document.querySelectorAll('nav button');
+      if (navBtns.length > 1) navBtns[1].classList.add('active');
+      setTimeout(fetchStatus, 600);
     }
 
     function confirmReboot() {

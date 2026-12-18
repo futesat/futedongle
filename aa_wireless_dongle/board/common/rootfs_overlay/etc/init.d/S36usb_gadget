@@ -70,7 +70,7 @@ start() {
 	# Bind the default gadget to the UDC controller immediately upon boot.
 	# This ensures the car's MIB infotainment unit detects an active USB device
 	# on D+/D- lines within the first 3 seconds of power, preventing the car from
-	# cutting USB power after 20-30 seconds while S43garage_gate waits for Car START.
+	# cutting USB power before Android Auto establishes a session.
 	UDC=""
 	W_UDC=0
 	while [ "$W_UDC" -lt 25 ]; do

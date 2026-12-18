@@ -260,17 +260,68 @@ void BluetoothHandler::clearHandoffInProgress(uint64_t token) {
     }
 }
 
+void BluetoothHandler::setTcpListening(bool listening) {
+    {
+        std::lock_guard<std::mutex> lock(m_tcpStateMutex);
+        m_tcpListening = listening;
+    }
+    m_tcpStateCv.notify_all();
+}
+
+void BluetoothHandler::notifyTcpSessionAccepted(std::function<bool(int64_t staleThresholdMs)> staleAborter) {
+    {
+        std::lock_guard<std::mutex> lock(m_tcpStateMutex);
+        m_tcpListening = false;
+        m_tcpSessionActive = true;
+        ++m_acceptedTcpSessionSeq;
+        m_staleProxyAborter = std::move(staleAborter);
+    }
+    m_tcpStateCv.notify_all();
+}
+
+void BluetoothHandler::notifyTcpSessionEnded() {
+    {
+        std::lock_guard<std::mutex> lock(m_tcpStateMutex);
+        m_tcpSessionActive = false;
+        m_staleProxyAborter = nullptr;
+    }
+    m_tcpStateCv.notify_all();
+}
+
+uint64_t BluetoothHandler::getAcceptedTcpSessionSeq() {
+    std::lock_guard<std::mutex> lock(m_tcpStateMutex);
+    return m_acceptedTcpSessionSeq;
+}
+
+bool BluetoothHandler::waitForTcpListenerReady(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(m_tcpStateMutex);
+    if (m_tcpListening) {
+        return true;
+    }
+    if (m_tcpSessionActive) {
+        // If an earlier TCP session stopped receiving traffic (>= 3s idle), the phone
+        // dropped Wi-Fi and is now initiating a fresh RFCOMM reconnect: abort the zombie
+        // TCP session immediately so main() re-opens port 5288 within ~300ms.
+        if (!m_staleProxyAborter || !m_staleProxyAborter(3000)) {
+            return false;
+        }
+    }
+    return m_tcpStateCv.wait_for(lock, timeout, [this]() { return m_tcpListening; });
+}
+
+bool BluetoothHandler::waitForTcpSessionAcceptedSince(uint64_t prevSeq, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(m_tcpStateMutex);
+    return m_tcpStateCv.wait_for(lock, timeout, [this, prevSeq]() {
+        return m_acceptedTcpSessionSeq != prevSeq;
+    });
+}
+
 bool BluetoothHandler::isHandoffInProgress() const {
     int64_t lastHandoff = m_lastHandoffTimestampMs.load();
-    return (lastHandoff > 0 && (currentTimeMs() - lastHandoff) < 15000);
+    return (lastHandoff > 0 && (currentTimeMs() - lastHandoff) < 22000);
 }
 
 bool BluetoothHandler::connectDevice() {
-    if (access("/var/run/garage_firing", F_OK) == 0) {
-        Logger::instance()->info("Garage Wi-Fi burst in progress, pausing Bluetooth paging\n");
-        return true;
-    }
-
     if (isHandoffInProgress()) {
         m_aclConnectedSinceMs = 0;
         m_aclConnectedPath.clear();
@@ -371,7 +422,7 @@ bool BluetoothHandler::connectDevice() {
 
     constexpr int DBUS_CONNECT_TIMEOUT_MS = 7500;
     constexpr int DBUS_DISCONNECT_TIMEOUT_MS = 5000;
-    constexpr int64_t ACL_HANDOFF_GRACE_MS = 8000;
+    constexpr int64_t ACL_HANDOFF_GRACE_MS = 15000;
 
     for (const std::string &device_path: device_paths) {
         if (isHandoffInProgress()) {
@@ -671,7 +722,11 @@ void BluetoothHandler::powerOff() {
     // finished during the boot hold before aawgd launched and gte_telemetryd has exited,
     // so power down hci0 completely to leave the phone's Bluetooth on factory HFP handsfree.
     const char* obdEnv = getenv("AAWG_ENABLE_OBD_TELEMETRY");
-    const bool keepHciPoweredForBle = (obdEnv && std::string(obdEnv) == "1");
+    const char* mfswEnv = getenv("AAWG_OBD_MFSW_OK_GARAGE");
+    const char* garageEnv = getenv("AAWG_ENABLE_GARAGE_OPEN");
+    const bool keepHciPoweredForBle =
+        (obdEnv && std::string(obdEnv) == "1") ||
+        ((!garageEnv || std::string(garageEnv) == "1") && (!mfswEnv || std::string(mfswEnv) == "1"));
 
     if (keepHciPoweredForBle) {
         setPairable(false);

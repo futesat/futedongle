@@ -21,6 +21,12 @@
 #include "bluetoothHandler.h"
 #include "proxyHandler.h"
 
+static int64_t proxyTimeMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
 void empty_signal_handler(int signal) {
     // Empty. We don't want to do anything but interrupt the thread.
 }
@@ -163,6 +169,10 @@ void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit)
             break;
         }
 
+        if (direction == ProxyDirection::TCP_to_USB) {
+            m_lastTcpRxMs.store(proxyTimeMs());
+        }
+
         // Write
         ssize_t wlen = writeFully(write_fd, buffer.data(), len, &should_exit);
 
@@ -208,6 +218,18 @@ void AAWProxy::stopForwarding(std::atomic<bool>& should_exit) {
     }
 
     m_exit_cv.notify_all();
+}
+
+bool AAWProxy::abortIfStale(int64_t staleThresholdMs) {
+    const int64_t lastRx = m_lastTcpRxMs.load();
+    const int64_t idleMs = (lastRx > 0) ? (proxyTimeMs() - lastRx) : staleThresholdMs;
+    if (idleMs < staleThresholdMs) {
+        return false;
+    }
+    Logger::instance()->info("Aborting stale TCP session (%lld ms idle) for incoming Bluetooth reconnect\n",
+                             static_cast<long long>(idleMs));
+    stopForwarding(m_should_exit);
+    return true;
 }
 
 constexpr uint16_t default_version_major = 1;
@@ -348,12 +370,14 @@ void AAWProxy::handleClient(int server_sock) {
     if (earlyVersionExchange) {
         if (Config::instance()->getConnectionStrategy() != ConnectionStrategy::USB_FIRST) {
             if (!UsbManager::instance().enableDefaultAndWaitForAccessory(std::chrono::seconds(30))) {
+                BluetoothHandler::instance().setTcpListening(false);
                 close(server_sock);
                 return;
             }
         }
 
         if (!openUsbAccessory()) {
+            BluetoothHandler::instance().setTcpListening(false);
             close(server_sock);
             return;
         }
@@ -361,6 +385,7 @@ void AAWProxy::handleClient(int server_sock) {
         if (!performUsbVersionExchange()) {
             close(m_usb_fd);
             m_usb_fd = -1;
+            BluetoothHandler::instance().setTcpListening(false);
             close(server_sock);
             return;
         }
@@ -369,6 +394,7 @@ void AAWProxy::handleClient(int server_sock) {
     struct sockaddr client_address;
     socklen_t client_addresslen = sizeof(client_address);
     if ((m_tcp_fd = accept(server_sock, &client_address, &client_addresslen)) < 0) {
+        BluetoothHandler::instance().setTcpListening(false);
         close(server_sock);
         if (m_usb_fd >= 0) {
             close(m_usb_fd);
@@ -379,6 +405,17 @@ void AAWProxy::handleClient(int server_sock) {
     }
 
     close(server_sock);
+    m_should_exit.store(false);
+    m_lastTcpRxMs.store(proxyTimeMs());
+    BluetoothHandler::instance().notifyTcpSessionAccepted([this](int64_t thresholdMs) {
+        return this->abortIfStale(thresholdMs);
+    });
+
+    struct SessionEndGuard {
+        ~SessionEndGuard() {
+            BluetoothHandler::instance().notifyTcpSessionEnded();
+        }
+    } sessionEndGuard;
 
     Logger::instance()->info("Tcp server accepted connection\n");
 
@@ -419,6 +456,7 @@ void AAWProxy::handleClient(int server_sock) {
             m_tcp_fd = -1;
             return;
         }
+        m_lastTcpRxMs.store(proxyTimeMs());
     } else {
         if (Config::instance()->getConnectionStrategy() != ConnectionStrategy::USB_FIRST) {
             if (!UsbManager::instance().enableDefaultAndWaitForAccessory(std::chrono::seconds(30))) {
@@ -433,18 +471,33 @@ void AAWProxy::handleClient(int server_sock) {
             m_tcp_fd = -1;
             return;
         }
+        m_lastTcpRxMs.store(proxyTimeMs());
     }
 
-    // Enable TCP keepalive so genuinely dead Wi-Fi peers drop in ~11s without
-    // killing an idle-but-alive session when switching to the car radio.
+    if (m_should_exit.load()) {
+        close(m_usb_fd);
+        m_usb_fd = -1;
+        close(m_tcp_fd);
+        m_tcp_fd = -1;
+        return;
+    }
+
+    // Enable TCP keepalive (~20s dead-peer detection) so dead Wi-Fi peers clear
+    // cleanly without false disconnects on brief RF interference bursts.
     int keepAlive = 1;
-    int keepIdle = 5;
-    int keepIntvl = 2;
-    int keepCnt = 3;
+    int keepIdle = 8;
+    int keepIntvl = 3;
+    int keepCnt = 4;
     setsockopt(m_tcp_fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
     setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
     setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, sizeof(keepIntvl));
     setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, sizeof(keepCnt));
+#ifdef TCP_USER_TIMEOUT
+    // Bound unacknowledged TCP retransmissions to 20s so a vanished peer releases
+    // port 5288 without hair-trigger disconnects during momentary Wi-Fi pauses.
+    unsigned int userTimeoutMs = 20000;
+    setsockopt(m_tcp_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs));
+#endif
 
     // Setup signal handler
     struct sigaction sa;
@@ -455,29 +508,33 @@ void AAWProxy::handleClient(int server_sock) {
         Logger::instance()->info("Adding signal handler failed: %s\n", strerror(errno));
     }
 
-    // Relax receive timeout once handshake completes so brief background pauses don't abort AA
+    // Relax receive and send timeouts once handshake completes so brief pauses don't abort AA
     struct timeval fwdRcvTv = {
         .tv_sec = 60,
         .tv_usec = 0,
     };
+    struct timeval fwdSndTv = {
+        .tv_sec = 25,
+        .tv_usec = 0,
+    };
     setsockopt(m_tcp_fd, SOL_SOCKET, SO_RCVTIMEO, &fwdRcvTv, sizeof(fwdRcvTv));
+    setsockopt(m_tcp_fd, SOL_SOCKET, SO_SNDTIMEO, &fwdSndTv, sizeof(fwdSndTv));
 
     Logger::instance()->info("Forwarding data between TCP and USB\n");
     StatusLed::instance().setMode(LedMode::StreamingActive);
-    std::atomic<bool> should_exit = false;
     {
         std::lock_guard<std::mutex> lock(m_exit_mutex);
         m_usb_tcp_done = false;
         m_tcp_usb_done = false;
     }
-    m_usb_tcp_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::USB_to_TCP, std::ref(should_exit));
-    m_tcp_usb_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::TCP_to_USB, std::ref(should_exit));
+    m_usb_tcp_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::USB_to_TCP, std::ref(m_should_exit));
+    m_tcp_usb_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::TCP_to_USB, std::ref(m_should_exit));
 
     {
         std::unique_lock<std::mutex> lock(m_exit_mutex);
         // Sleep with 0% CPU until either forwarding thread requests exit
         m_exit_cv.wait(lock, [&]() {
-            return should_exit.load() || (m_usb_tcp_done && m_tcp_usb_done);
+            return m_should_exit.load() || (m_usb_tcp_done && m_tcp_usb_done);
         });
 
         // Once exit is requested, pulse SIGUSR1 every 25ms under m_exit_mutex
@@ -549,6 +606,7 @@ std::optional<std::thread> AAWProxy::startServer(int32_t port) {
     }
 
     Logger::instance()->info("Tcp server listening on %d\n", port);
+    BluetoothHandler::instance().setTcpListening(true);
 
     return std::thread(&AAWProxy::handleClient, this, server_sock);
 }

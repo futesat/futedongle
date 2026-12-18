@@ -1,5 +1,7 @@
+#include <chrono>
 #include <signal.h>
 #include <stdio.h>
+#include <thread>
 #include <unistd.h>
 
 #include "common.h"
@@ -23,6 +25,7 @@ int main(void) {
     }
 
     while (true) {
+        const auto cycleStart = std::chrono::steady_clock::now();
         StatusLed::instance().setMode(LedMode::SearchingPhone);
         Logger::instance()->info("Connection Strategy: %d\n", connectionStrategy);
 
@@ -57,8 +60,11 @@ int main(void) {
         UsbManager::instance().disableGadget();
 
         if (connectionStrategy != ConnectionStrategy::DONGLE_MODE) {
-            // sleep for a couple of seconds before retrying
-            sleep(2);
+            // Re-open TCP :5288 quickly (~300ms) after an active session drops so phone
+            // reconnects never hit ECONNREFUSED; back off 1.5s only on instant errors.
+            const auto cycleElapsed = std::chrono::steady_clock::now() - cycleStart;
+            const auto pauseMs = (cycleElapsed >= std::chrono::seconds(2)) ? 300 : 1500;
+            std::this_thread::sleep_for(std::chrono::milliseconds(pauseMs));
         }
     }
 

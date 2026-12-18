@@ -82,8 +82,8 @@ case "$1" in
 			done
 
 			# Enforce interface naming: wlan0 MUST be the onboard SDIO/Broadcom chip (for Android Auto 5 GHz AP),
-			# and any USB Wi-Fi adapter MUST be wlan1 (or wlan2).
-			if [ -d /sys/class/net/wlan0 ] && [ -d /sys/class/net/wlan1 ]; then
+			# and any USB Wi-Fi adapter MUST be wlan1 (or wlan2). Never touch wlan0 if hostapd is already running.
+			if [ -d /sys/class/net/wlan0 ] && [ -d /sys/class/net/wlan1 ] && ! pidof hostapd >/dev/null 2>&1; then
 				dev0=$(readlink -f /sys/class/net/wlan0/device 2>/dev/null || true)
 				dev1=$(readlink -f /sys/class/net/wlan1/device 2>/dev/null || true)
 				case "$dev0" in

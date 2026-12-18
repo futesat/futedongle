@@ -114,7 +114,7 @@ int main(int argc, char *argv[]) {
   const char *payload = argv[3];
   const char *ifaceArg =
       (argc >= 5 && argv[4][0] != '\0') ? argv[4] : getenv("GARAGE_IFACE");
-  std::string iface = (ifaceArg && ifaceArg[0] != '\0') ? ifaceArg : "wlan0";
+  std::string iface = (ifaceArg && ifaceArg[0] != '\0') ? ifaceArg : "wlan1";
   if (iface.size() >= IFNAMSIZ) {
     iface.resize(IFNAMSIZ - 1);
   }
